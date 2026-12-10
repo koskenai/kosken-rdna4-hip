@@ -9,9 +9,15 @@ Loaded in every vLLM process through the `vllm.general_plugins` entry point. Swi
 With all switches off nothing is patched and vLLM runs unchanged. Every patched path is a
 custom op whose eager body picks the HIP kernels or the stock code by token count, so the
 torch.compile graph stays valid for any batch size.
+
+vLLM loads general plugins in every process, also in ones without a GPU (`vllm bench`, the
+API server). So register() imports nothing heavy: it installs an import hook, and each patch
+runs right after vLLM itself imports the Qwen4Exp module it changes.
 """
 
+import importlib.abc
 import os
+import sys
 
 import torch
 
@@ -36,18 +42,70 @@ def register() -> None:
     from vllm.logger import init_logger
 
     log = init_logger("vllm.kosken_rdna4")
-    try:
-        import kosken_rdna4  # noqa: F401  (loads _C.so and the fake impls)
-    except Exception as e:  # noqa: BLE001
-        log.warning("kosken_rdna4: ops failed to load (%s); stock vLLM paths stay", e)
-        return
     _patch_cache_key(moe, hc, dv)
+    pkg = "vllm.models.qwen4_exp.amd."
     if moe:
-        _patch_moe(log, _env_int("KOSKEN_MOE_MAX_M", 64))
+        _on_import(pkg + "model", lambda m: _patch_moe(log, _env_int("KOSKEN_MOE_MAX_M", 64), m))
     if hc:
-        _patch_hc(log, _env_int("KOSKEN_HC_MAX_M", 16))
+        _on_import(pkg + "hyperconnection", lambda m: _patch_hc(log, _env_int("KOSKEN_HC_MAX_M", 16), m))
     if dv:
-        _patch_draft_vocab(log, dv)
+        _on_import(pkg + "mtp", lambda m: _patch_draft_vocab(log, dv, m))
+
+
+# ---------------------------------------------------------------- deferred patching
+
+_hooks: dict = {}
+_ops_state: list = []  # [] not tried, [True] loaded, [False] failed
+
+
+def _ops_loaded(log) -> bool:
+    if not _ops_state:
+        try:
+            import kosken_rdna4  # noqa: F401  (loads _C.so and the fake impls)
+            _ops_state.append(True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("kosken_rdna4: ops failed to load (%s); stock vLLM paths stay", e)
+            _ops_state.append(False)
+    return _ops_state[0]
+
+
+def _run_hook(name, module):
+    for fn in _hooks.pop(name, []):
+        fn(module)
+
+
+class _Finder(importlib.abc.MetaPathFinder):
+    """Wraps the loader of a hooked module so the patch runs right after the module body."""
+
+    def find_spec(self, name, path, target=None):
+        if name not in _hooks:
+            return None
+        for f in sys.meta_path:
+            if f is self or not hasattr(f, "find_spec"):
+                continue
+            spec = f.find_spec(name, path, target)
+            if spec is not None:
+                break
+        else:
+            return None
+        loader = spec.loader
+        stock = loader.exec_module
+
+        def exec_module(module):
+            stock(module)
+            _run_hook(name, module)
+
+        loader.exec_module = exec_module
+        return spec
+
+
+def _on_import(name, fn):
+    if name in sys.modules:
+        fn(sys.modules[name])
+        return
+    _hooks.setdefault(name, []).append(fn)
+    if not any(isinstance(f, _Finder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _Finder())
 
 
 # ---------------------------------------------------------------- compile cache key
@@ -151,9 +209,10 @@ def _prepare_moe(block):
     return k
 
 
-def _patch_moe(log, max_m):
+def _patch_moe(log, max_m, qm):
+    if not _ops_loaded(log):
+        return
     from vllm.forward_context import get_forward_context
-    from vllm.models.qwen4_exp.amd import model as qm
     from vllm.utils.torch_utils import _USE_LAYERNAME, direct_register_custom_op
 
     Block = qm.Qwen4ExpSparseMoeBlock
@@ -210,9 +269,10 @@ def _patch_moe(log, max_m):
 # ---------------------------------------------------------------- HC
 
 
-def _patch_hc(log, max_m):
+def _patch_hc(log, max_m, hm):
+    if not _ops_loaded(log):
+        return
     from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
-    from vllm.models.qwen4_exp.amd import hyperconnection as hm
     from vllm.utils.torch_utils import direct_register_custom_op
 
     GR = hm.GatedResidual
@@ -291,9 +351,8 @@ def _patch_hc(log, max_m):
 # ---------------------------------------------------------------- MTP draft vocabulary
 
 
-def _patch_draft_vocab(log, K):
+def _patch_draft_vocab(log, K, mm):
     from vllm.config import get_current_vllm_config
-    from vllm.models.qwen4_exp.amd import mtp as mm
 
     MTP = mm.Qwen4ExpMTP
     stock_logits = MTP.compute_logits
