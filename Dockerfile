@@ -2,6 +2,9 @@
 # docker build -t vllm-openai-rocm-kosken-rdna4 .
 ARG BASE=vllm/vllm-openai-rocm:v0.35.0.post5002
 FROM ${BASE}
+LABEL org.opencontainers.image.source="https://github.com/koskenai/kosken-rdna4-hip" \
+      org.opencontainers.image.description="vLLM ROCm with the kosken-rdna4 HIP kernels for Qwen4-35B-A3B on RDNA4 (gfx1201). Experimental." \
+      org.opencontainers.image.licenses="MIT"
 COPY pyproject.toml LICENSE README.md /opt/kosken-rdna4/
 COPY csrc /opt/kosken-rdna4/csrc
 COPY kosken_rdna4 /opt/kosken-rdna4/kosken_rdna4
