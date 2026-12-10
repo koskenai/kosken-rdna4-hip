@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kosken-rdna4"
+version = "0.1.0"
+description = "RDNA4 (gfx1201) HIP decode kernels for Qwen4-35B-A3B on vLLM ROCm"
+requires-python = ">=3.10"
+license = "MIT"
+readme = "README.md"
+
+[project.entry-points."vllm.general_plugins"]
+kosken_rdna4 = "kosken_rdna4.vllm_plugin:register"
+
+[tool.setuptools]
+packages = ["kosken_rdna4"]
+
+[tool.setuptools.package-data]
+kosken_rdna4 = ["_C.so"]

@@ -1,0 +1,69 @@
+# kosken-rdna4-hip
+
+HIP decode kernels for [`BarraHome/Qwen4-35B-A3B-W4A16-Kosken`](https://huggingface.co/BarraHome/Qwen4-35B-A3B-W4A16-Kosken) on vLLM ROCm, for AMD RDNA4 (gfx1201, tested on a Radeon AI PRO R9700).
+
+The kernels replace two parts of each decode step:
+
+- the MoE block (router, top 8, int4 experts, shared expert) in 4 kernel launches instead of about 16;
+- the hyper-connection mix in 3 launches instead of 5 to 7.
+
+Every sum has a fixed order, so the output is deterministic. vLLM is not rebuilt: a vLLM plugin routes the work to the kernels at decode sizes and keeps the stock code for prefill.
+
+## Results
+
+One R9700, MTP with 4 speculative tokens, `tools/spec_bench.py` (5 prompts, 512 output tokens, decode tokens per second):
+
+| | chat | greedy |
+|---|---|---|
+| vLLM ROCm `v0.35.0.post5002` | 82.4 | 84.7 |
+| with these kernels | 164.3 | 171.5 |
+
+Mean NLL on about 25k tokens of text and code: 1.0448 stock, 1.0462 with the kernels. Two runs of the same code differ by up to 0.003.
+
+## Use
+
+```sh
+docker build -t vllm-openai-rocm-kosken-rdna4 .
+docker run --device /dev/kfd --device /dev/dri --ipc=host \
+  -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
+  vllm-openai-rocm-kosken-rdna4 \
+  vllm serve BarraHome/Qwen4-35B-A3B-W4A16-Kosken --trust-remote-code \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
+```
+
+The vLLM log shows `kosken_rdna4: HIP MoE on` and `kosken_rdna4: HIP hyper-connection mix running` when the kernels run.
+
+Switches (environment variables):
+
+| Variable | Image default | Effect |
+|---|---|---|
+| `KOSKEN_HIP_MOE` | 1 | fused MoE kernels |
+| `KOSKEN_HIP_HC` | 1 | fused hyper-connection kernels |
+| `KOSKEN_MOE_MAX_M` | 64 | largest token count for the MoE kernels (64 is the kernel limit) |
+| `KOSKEN_HC_MAX_M` | 16 | largest token count for the hyper-connection kernels |
+| `KOSKEN_DRAFT_VOCAB` | 0 | MTP draft logits on the first K token ids only; off, because it lowers acceptance |
+
+With every switch at 0 the image behaves like the base image.
+
+## Develop
+
+The tools run in the base vLLM image with Docker. Set `HF_CACHE` to the directory or Docker volume that holds the model (default `~/.cache/huggingface`).
+
+```sh
+tools/build.sh                               # build kosken_rdna4/_C.so
+tools/run.sh /src/tools/check_ops.py --bench # compare each op with an fp32 and a stock-rounding reference on real weights
+tools/run.sh /src/tools/kprof.py 1 5 16      # per-kernel GPU time at these token counts
+tools/resource.sh                            # VGPRs, scratch and spills per kernel
+```
+
+`tools/spec_bench.py PORT MODEL` and `tools/nll_eval.py PORT MODEL TEXTS_DIR` measure a running server.
+
+## Limits
+
+- Built for this model's shapes: hidden 2048, expert intermediate 512, 256 experts, top 8, 4 hyper-connection streams with rank 256.
+- One GPU: no tensor, expert or sequence parallel.
+- gfx1201 only.
+
+## License
+
+MIT

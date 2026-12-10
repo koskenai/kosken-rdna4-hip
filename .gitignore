@@ -1,0 +1,5 @@
+build/
+csrc/*.hip
+kosken_rdna4/_C.so
+__pycache__/
+SPEC.md
