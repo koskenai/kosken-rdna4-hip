@@ -22,11 +22,12 @@ Mean NLL on about 25k tokens of text and code: 1.0448 stock, 1.0462 with the ker
 
 ## Use
 
+The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.35.0.post5005` (the tag `experimental` points to the newest build). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.35.0.post5005 .`
+
 ```sh
-docker build -t vllm-openai-rocm-kosken-rdna4 .
 docker run --device /dev/kfd --device /dev/dri --ipc=host \
   -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
-  vllm-openai-rocm-kosken-rdna4 \
+  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.35.0.post5005 \
   vllm serve BarraHome/Qwen4-35B-A3B-W4A16-Kosken --trust-remote-code \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
