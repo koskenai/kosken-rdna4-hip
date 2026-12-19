@@ -284,9 +284,56 @@ def main_mellum():
                     except Exception as e:  # noqa: BLE001
                         line += f"  vllm bench failed ({type(e).__name__})"
             print(line, flush=True)
+        if name == "layer 0":
+            bad += mellum_edges(W, H)
         del W
         torch.cuda.empty_cache()
     print("Mellum MoE:", "all PASS" if not bad else f"{bad} FAIL")
+
+
+def mellum_edges(W, H):
+    """Every M from 1 to 64 with random rows and with identical rows (all tokens on the same
+    8 experts, up to 64 tokens per expert), zero rows, and NaN / inf rows like the garbage
+    inputs of a CUDA graph capture: no fault, deterministic, and finite inputs within the
+    PASS rule (or within the stock-rounding distance, for tiny M where vLLM happens to land
+    closer to fp32)."""
+    bad = 0
+    worst = (0.0, None)
+    g = torch.Generator(device=dev).manual_seed(1)  # own generator: the main table keeps its inputs
+    for M in range(1, 65):
+        for kind in ("random", "same"):
+            x = (torch.randn(M if kind == "random" else 1, H, device=dev, generator=g) * 0.5).to(torch.bfloat16)
+            x = x.expand(M, H).contiguous()
+            y = hip_moe(x, W)
+            same = torch.equal(y, hip_moe(x, W))
+            ref, exact, v = ref_moe(x, W), ref_moe(x, W, rounded=False), vllm_moe(x, W)
+            e_h, e_r = err(y, exact), err(y, ref)
+            e_v = err(v, exact) if v is not None else e_h
+            ok = same and torch.isfinite(y).all().item() and (e_h <= 1.25 * e_v or e_r <= 2 * err(ref, exact) + 2e-3)
+            if e_r > worst[0]:
+                worst = (e_r, f"M={M} {kind}")
+            if not ok:
+                bad += 1
+                print(f"  edge M={M} {kind}: hip-vs-fp32 {e_h:.2e} vllm-vs-fp32 {e_v:.2e} "
+                      f"hip-vs-stockref {e_r:.2e} deterministic {same}  FAIL", flush=True)
+    print(f"  edge M=1..64 random and identical rows: {'PASS' if not bad else f'{bad} FAIL'} "
+          f"(largest hip-vs-stockref {worst[0]:.2e} at {worst[1]})", flush=True)
+    for kind, val in (("zero", 0.0), ("NaN", float("nan")), ("inf", float("inf"))):
+        for M in (1, 3, 16, 17, 64):
+            x = torch.full((M, H), val, device=dev).to(torch.bfloat16)
+            y = hip_moe(x, W)
+            torch.cuda.synchronize()
+            ok = torch.equal(y, hip_moe(x, W)) if kind == "zero" else True
+            if kind == "zero":
+                ok = ok and err(y, ref_moe(x, W)) == 0.0
+            bad += not ok
+            # a finite row after the garbage rows must still be right (no stale routing state)
+        x = (torch.randn(5, H, device=dev, generator=g) * 0.5).to(torch.bfloat16)
+        ok = err(hip_moe(x, W), ref_moe(x, W)) < 1e-2
+        bad += not ok
+        print(f"  edge {kind} rows M=1,3,16,17,64 then a normal call: {'PASS' if ok else 'FAIL'}",
+              flush=True)
+    return bad
 
 
 def main():

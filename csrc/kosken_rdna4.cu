@@ -812,16 +812,19 @@ __global__ __launch_bounds__(NT) void moe_route_mma_kernel(MoeArgs A) {
     const float s = wave_sum(v0 + v1);
     v0 = e0 < E ? v0 / s : -1.f;
     v1 = e1 < E ? v1 / s : -1.f;
-    probs[wave][e0] = v0;
-    probs[wave][e1] = v1;
+    // rank keys: NaN (from NaN or inf logits, e.g. garbage rows of a CUDA graph capture)
+    // ranks lowest, so (key, id) stays a strict order and every row picks exactly K experts
+    const float k0 = v0 == v0 ? v0 : -2.f, k1 = v1 == v1 ? v1 : -2.f;
+    probs[wave][e0] = k0;
+    probs[wave][e1] = k1;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
     __builtin_amdgcn_wave_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
     int r0 = 0, r1 = 0;
     for (int i = 0; i < E; i++) {
       const float p = probs[wave][i];
-      r0 += (p > v0) || (p == v0 && i < e0);
-      r1 += (p > v1) || (p == v1 && i < e1);
+      r0 += (p > k0) || (p == k0 && i < e0);
+      r1 += (p > k1) || (p == k1 && i < e1);
     }
     __builtin_amdgcn_wave_barrier();
     if (e0 < E && r0 < K) {
