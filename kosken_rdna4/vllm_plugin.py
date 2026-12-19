@@ -4,7 +4,8 @@ Loaded in every vLLM process through the `vllm.general_plugins` entry point. Swi
 
 - KOSKEN_HIP_MOE=1       fused MoE block (router, experts, shared expert) for M <= KOSKEN_MOE_MAX_M
 - KOSKEN_HIP_MOE_MELLUM=1  fused MoE block of Mellum (Transformers modeling backend, experimental)
-                         for M <= KOSKEN_MOE_MAX_M; defaults to the value of KOSKEN_HIP_MOE
+                         for M <= KOSKEN_MELLUM_MAX_M (default 8: the HIP path costs linear in M and
+                         is slower than stock Triton above M 8 on the R9700); defaults to KOSKEN_HIP_MOE
 - KOSKEN_HIP_HC=1        fused hyper-connection mix for M <= KOSKEN_HC_MAX_M
 - KOSKEN_DRAFT_VOCAB=K   MTP drafter logits on token ids [0, K) only (greedy drafting); 0 = off
 
@@ -53,7 +54,7 @@ def register() -> None:
         _on_import(pkg + "model", lambda m: _patch_moe(log, _env_int("KOSKEN_MOE_MAX_M", 64), m))
     if mel:
         _on_import("vllm.model_executor.models.transformers.moe",
-                   lambda m: _patch_mellum(log, _env_int("KOSKEN_MOE_MAX_M", 64), m))
+                   lambda m: _patch_mellum(log, _env_int("KOSKEN_MELLUM_MAX_M", 8), m))
     if hc:
         _on_import(pkg + "hyperconnection", lambda m: _patch_hc(log, _env_int("KOSKEN_HC_MAX_M", 16), m))
     if dv:
@@ -133,7 +134,7 @@ def _patch_cache_key(moe, mel, hc, dv):
         so = hashlib.sha256(f.read()).hexdigest()[:16]
     with open(os.path.abspath(__file__), "rb") as f:
         py = hashlib.sha256(f.read()).hexdigest()[:16]
-    factor = (f"kosken_rdna4 moe={moe}/{_env_int('KOSKEN_MOE_MAX_M', 64)} mellum={mel} "
+    factor = (f"kosken_rdna4 moe={moe}/{_env_int('KOSKEN_MOE_MAX_M', 64)} mellum={mel}/{_env_int('KOSKEN_MELLUM_MAX_M', 8)} "
               f"hc={hc}/{_env_int('KOSKEN_HC_MAX_M', 16)} dv={dv} so={so} py={py}")
     stock = caching.aot_compile_hash_factors
 

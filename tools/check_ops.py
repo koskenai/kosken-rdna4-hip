@@ -271,7 +271,8 @@ def main_mellum():
                     f"{err(ref, exact):.2e}  hip-vs-fp32 {err(y, exact):.2e}")
             v = vllm_moe(x, W)
             if v is not None:
-                ok = err(y, v) <= err(v, exact)
+                # HIP and vLLM round differently, so hip-vs-vllm adds both errors: judge each against fp32
+                ok = err(y, exact) <= 1.25 * err(v, exact)
                 bad += not ok
                 line += (f"  hip-vs-vllm {err(y, v):.2e}  vllm-vs-fp32 {err(v, exact):.2e}"
                          f"  {'PASS' if ok else 'FAIL'}")
