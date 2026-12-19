@@ -1,9 +1,14 @@
 """Check the kosken_rdna4 ops against fp32 references on real checkpoint weights.
 
 Run inside the vLLM image with the GPU, the HF cache volume and this repo at /src:
-  python3 /src/tools/check_ops.py [--bench]
+  python3 /src/tools/check_ops.py [--bench]            Qwen4-35B-A3B-W4A16-Kosken: MoE and HC
+  python3 /src/tools/check_ops.py --mellum [--bench]   Mellum2.1-12B-A2.5B-Thinking-W4A16-Kosken: MoE
+MODEL_DIR overrides the checkpoint directory (default: the snapshot in the HF cache).
 The reference follows the stock rounding points (bf16 outputs of each GEMM) and an exact
-fp32 reference shows how far the stock rounding itself moves the result.
+fp32 reference shows how far the stock rounding itself moves the result. The Mellum mode also
+runs vLLM's own stock path (fused_topk + Triton WNA16 fused_experts) on the same weights and
+inputs, and passes when hip-vs-vllm <= vllm-vs-fp32 (the Qwen4 rule: the HIP error is no larger
+than the difference between the stock BF16 path and an fp32 reference).
 """
 
 import glob
@@ -19,10 +24,13 @@ import kosken_rdna4  # noqa: E402
 
 torch.manual_seed(0)
 dev = "cuda"
+MELLUM = "--mellum" in sys.argv
+_REPO = ("BarraHome--Mellum2.1-12B-A2.5B-Thinking-W4A16-Kosken" if MELLUM
+         else "BarraHome--Qwen4-35B-A3B-W4A16-Kosken")
 SNAP = os.environ.get("MODEL_DIR") or glob.glob(
-    "/root/.cache/huggingface/hub/models--BarraHome--Qwen4-35B-A3B-W4A16-Kosken/snapshots/*/"
-)[0]
+    f"/root/.cache/huggingface/hub/models--{_REPO}/snapshots/*/")[0]
 SNAP = SNAP.rstrip("/") + "/"
+CFG = json.load(open(SNAP + "config.json"))
 IDX = json.load(open(SNAP + "model.safetensors.index.json"))["weight_map"]
 _handles = {}
 
@@ -58,7 +66,7 @@ def deq4(packed, scale, gs):
 # ------------------------------------------------------------------ MoE
 
 def load_moe(prefix, gs):
-    E = 256
+    E = CFG["num_experts"] if MELLUM else 256
     gate = [T(f"{prefix}.experts.{e}.gate_proj.weight_packed") for e in range(E)]
     up = [T(f"{prefix}.experts.{e}.up_proj.weight_packed") for e in range(E)]
     down = [T(f"{prefix}.experts.{e}.down_proj.weight_packed") for e in range(E)]
@@ -71,12 +79,15 @@ def load_moe(prefix, gs):
     s2 = torch.stack(dsc).contiguous()
     d = dict(
         wg=T(f"{prefix}.gate.weight").to(torch.bfloat16),
-        wsg=T(f"{prefix}.shared_expert_gate.weight").to(torch.bfloat16).reshape(-1),
         w13=w13.view(torch.uint8), s13=s13, w2=w2.view(torch.uint8), s2=s2, gs=gs,
-        w13_i32=w13, w2_i32=w2,
+        w13_i32=w13, w2_i32=w2, topk=CFG["num_experts_per_tok"] if MELLUM else 8,
+        renorm=bool(CFG.get("norm_topk_prob", True)) if MELLUM else True,
     )
     sp = f"{prefix}.shared_expert"
-    if f"{sp}.gate_proj.weight_packed" in IDX:
+    if f"{prefix}.shared_expert_gate.weight" not in IDX:  # no shared expert (Mellum)
+        d.update(wsg=None, skind=0, sw13=None, sw2=None, ss13=None, ss2=None)
+    elif f"{sp}.gate_proj.weight_packed" in IDX:
+        d["wsg"] = T(f"{prefix}.shared_expert_gate.weight").to(torch.bfloat16).reshape(-1)
         g8 = unpack8(T(f"{sp}.gate_proj.weight_packed"))
         u8 = unpack8(T(f"{sp}.up_proj.weight_packed"))
         d8 = unpack8(T(f"{sp}.down_proj.weight_packed"))
@@ -86,6 +97,7 @@ def load_moe(prefix, gs):
         d.update(skind=1, sw13=torch.cat([g8, u8]).contiguous(), sw2=d8.contiguous(),
                  ss13=rbf(torch.cat([gsc, usc])).contiguous(), ss2=rbf(dsc).contiguous())
     else:
+        d["wsg"] = T(f"{prefix}.shared_expert_gate.weight").to(torch.bfloat16).reshape(-1)
         g = T(f"{sp}.gate_proj.weight").to(torch.bfloat16)
         u = T(f"{sp}.up_proj.weight").to(torch.bfloat16)
         dn = T(f"{sp}.down_proj.weight").to(torch.bfloat16)
@@ -99,13 +111,15 @@ def ref_moe(x, W, rounded=True):
     xf = x.float()
     logits = r(xf @ W["wg"].float().T)
     p = torch.softmax(logits, -1)
-    tv, ti = p.topk(8, -1)
-    tv = tv / tv.sum(-1, keepdim=True)
+    K = W["topk"]
+    tv, ti = p.topk(K, -1)
+    if W["renorm"]:
+        tv = tv / tv.sum(-1, keepdim=True)
     out = torch.zeros(x.shape[0], x.shape[1], device=dev)
     I = W["w2_i32"].shape[2] * 8
     cache = {}
     for m in range(x.shape[0]):
-        for j in range(8):
+        for j in range(K):
             e = int(ti[m, j])
             if e not in cache:
                 w13 = deq4(W["w13_i32"][e], W["s13"][e], W["gs"])
@@ -116,6 +130,8 @@ def ref_moe(x, W, rounded=True):
             u = r(xf[m] @ w13[I:].T)
             h = r(torch.nn.functional.silu(g) * u)
             out[m] += r(tv[m, j] * (h @ w2.T))
+    if W["skind"] == 0:
+        return r(out)
     if W["skind"] == 1:
         s13 = W["sw13"].float() * W["ss13"][:, None]
         s2 = W["sw2"].float() * W["ss2"][:, None]
@@ -132,8 +148,34 @@ def ref_moe(x, W, rounded=True):
 
 def hip_moe(x, W):
     return torch.ops.kosken_rdna4.moe_fused(
-        x, W["wg"], W["wsg"], W["w13"], W["s13"], W["w2"], W["s2"], W["gs"], 8, True,
-        W["sw13"], W["ss13"], W["sw2"], W["ss2"], W["skind"])
+        x, W["wg"], W["wsg"], W["w13"], W["s13"], W["w2"], W["s2"], W["gs"], W["topk"],
+        W["renorm"], W["sw13"], W["ss13"], W["sw2"], W["ss2"], W["skind"])
+
+
+_vllm_moe_state = {}
+
+
+def vllm_moe(x, W):
+    """vLLM's stock routed path on the same weights: bf16 router GEMM, fused_topk (softmax),
+    Triton WNA16 fused_experts. Routed experts only (no shared expert). None if it cannot run."""
+    if "err" in _vllm_moe_state:
+        return None
+    try:
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.model_executor.layers.fused_moe import fused_experts, fused_topk
+        from vllm.model_executor.layers.fused_moe.config import int4_w4a16_moe_quant_config
+        if "cfg" not in _vllm_moe_state:
+            _vllm_moe_state["cfg"] = VllmConfig()
+        with set_current_vllm_config(_vllm_moe_state["cfg"]):
+            logits = torch.nn.functional.linear(x, W["wg"])
+            tw, ti, _ = fused_topk(x, logits, W["topk"], W["renorm"])
+            qc = int4_w4a16_moe_quant_config(w1_scale=W["s13"], w2_scale=W["s2"],
+                                             block_shape=[0, W["gs"]])
+            return fused_experts(x, W["w13"], W["w2"], tw, ti, quant_config=qc)
+    except Exception as e:  # noqa: BLE001
+        _vllm_moe_state["err"] = repr(e)
+        print(f"  vLLM stock path not run: {e!r}", flush=True)
+        return None
 
 
 # ------------------------------------------------------------------ HC
@@ -207,7 +249,48 @@ def bench(fn, n=200):
     return a.elapsed_time(b) * 1000 / n
 
 
+def main_mellum():
+    do_bench = "--bench" in sys.argv
+    L = CFG["num_hidden_layers"]
+    layers = [("layer 0", "model.layers.0.mlp"), (f"layer {L - 1}", f"model.layers.{L - 1}.mlp")]
+    if "mtp.layers.0.mlp.gate.weight" in IDX:
+        layers.append(("MTP layer", "mtp.layers.0.mlp"))
+    gs = CFG["quantization_config"]["config_groups"]["group_1"]["weights"]["group_size"]
+    H = CFG["hidden_size"]
+    bad = 0
+    for name, prefix in layers:
+        W = load_moe(prefix, gs)
+        print(f"Mellum MoE {name}: E {W['w13'].shape[0]} H {H} I {W['w2'].shape[2] * 2} "
+              f"top-k {W['topk']} renorm {W['renorm']} group {gs} scale {W['s13'].dtype}")
+        for M in (1, 2, 4, 8, 16, 32, 64):
+            x = (torch.randn(M, H, device=dev) * 0.5).to(torch.bfloat16)
+            ref = ref_moe(x, W)
+            exact = ref_moe(x, W, rounded=False)
+            y = hip_moe(x, W)
+            line = (f"  M={M:3d} hip-vs-stockref {err(y, ref):.2e}  stockref-vs-fp32 "
+                    f"{err(ref, exact):.2e}  hip-vs-fp32 {err(y, exact):.2e}")
+            v = vllm_moe(x, W)
+            if v is not None:
+                ok = err(y, v) <= err(v, exact)
+                bad += not ok
+                line += (f"  hip-vs-vllm {err(y, v):.2e}  vllm-vs-fp32 {err(v, exact):.2e}"
+                         f"  {'PASS' if ok else 'FAIL'}")
+            if do_bench:
+                line += f"  hip {bench(lambda: hip_moe(x, W)):7.1f} us"
+                if v is not None:
+                    try:
+                        line += f"  vllm {bench(lambda: vllm_moe(x, W)):7.1f} us"
+                    except Exception as e:  # noqa: BLE001
+                        line += f"  vllm bench failed ({type(e).__name__})"
+            print(line, flush=True)
+        del W
+        torch.cuda.empty_cache()
+    print("Mellum MoE:", "all PASS" if not bad else f"{bad} FAIL")
+
+
 def main():
+    if MELLUM:
+        return main_mellum()
     do_bench = "--bench" in sys.argv
     eps = 1e-6
     for name, prefix, gs in [("GDN layer 0", "model.language_model.layers.0.mlp", 128),

@@ -1,4 +1,5 @@
-// Kosken RDNA4 (gfx1201) decode kernels for Qwen4-35B-A3B-W4A16-Kosken.
+// Kosken RDNA4 (gfx1201) decode kernels for Qwen4-35B-A3B-W4A16-Kosken, and the MoE kernels
+// for Mellum2.1-12B-A2.5B-W4A16-Kosken too (experimental).
 //
 // Design rules (measured on the R9700): one workgroup reads about 15 GB/s, so every
 // weight-reading kernel spreads its weights over 64+ workgroups and issues all its loads
@@ -69,8 +70,12 @@ static inline const uint16_t* u16(const at::Tensor& t) { return (const uint16_t*
 // moe_down     : grid (active slot, row block): down GEMV of each pair -> y [M*9, H] fp32.
 // moe_finalize : out[m] = bf16(bf16(sum of the routed y) + shared y), in a fixed order.
 //
-// Each thread keeps 8 uint4 of one weight row in registers; TPR threads (consecutive lanes)
+// Each thread keeps NW uint4 of one weight row in registers; TPR threads (consecutive lanes)
 // share a row and combine their partial sums with DPP. No atomics: deterministic.
+//
+// The kernels are templates on hidden (HH) and intermediate (II) size. Built shapes:
+//   2048 / 512  Qwen4-35B-A3B, with the shared expert (int8 or bf16)
+//   2304 / 896  Mellum2.1-12B-A2.5B, no shared expert
 
 #define TOPK_MAX 8
 #ifndef RTILE
@@ -94,6 +99,30 @@ __device__ __forceinline__ float group_sum(float v) {
 
 // elements per uint4 of a weight kind: 0 int4, 1 int8, 2 bf16
 template <int KIND> struct KindT { static constexpr int EPU = KIND == 0 ? 32 : (KIND == 1 ? 16 : 8); };
+
+// Tiling of a GEMV over rows of K elements: NW uint4 per thread, TPR threads per row
+// (a power of two, so group_sum works), TPR * NW * EPU == K. The default is the Qwen4 tiling
+// (NW = WPT); K that WPT does not divide get their own specialization.
+template <int KIND, int K> struct Tile {
+  static constexpr int EPU = KindT<KIND>::EPU;
+  static constexpr int NW = WPT;
+  static constexpr int TPR = K / (WPT * EPU);
+};
+template <> struct Tile<0, 2304> {  // Mellum up: 2304 = 8 threads x 9 uint4 x 32
+  static constexpr int EPU = 32, NW = 9, TPR = 8;
+};
+template <> struct Tile<0, 896> {   // Mellum down: 896 = 4 threads x 7 uint4 x 32
+  static constexpr int EPU = 32, NW = 7, TPR = 4;
+};
+template <int KIND, int K> __host__ __device__ constexpr bool tile_ok() {
+  using T = Tile<KIND, K>;
+  return T::TPR >= 1 && T::TPR <= WAVE && (T::TPR & (T::TPR - 1)) == 0 &&
+         T::TPR * T::NW * T::EPU == K;
+}
+// only the Qwen4 shape has a shared expert
+template <int HH, int II> __host__ __device__ constexpr bool has_shared_shape() {
+  return HH == 2048 && II == 512;
+}
 
 // dot of one uint4 of weights (EPU elements) with EPU floats
 // Opaque copy: stops the compiler from hoisting the weight decode out of the row loop
@@ -155,21 +184,26 @@ __device__ __forceinline__ int block_excl_scan(int v, int* tmp, int* total) {
   return pre + x - v;
 }
 
+template <int HH>
 __global__ __launch_bounds__(NT) void moe_route_kernel(MoeArgs A) {
-  __shared__ __align__(16) uint16_t xs[RTILE * 2048];
+  __shared__ __align__(16) uint16_t xs[RTILE * HH];
   __shared__ float part[NWAVES][RTILE];
   __shared__ int is_last;
   const int t = threadIdx.x, wave = t / WAVE, lane = t % WAVE;
   const int H = A.H, has_sh = A.wsg != nullptr, NO = A.E + has_sh;
-  // 4 outputs per workgroup, 2 waves per output (k halves), 4 uint4 per lane (H = 2048)
+  // 4 outputs per workgroup, 2 waves per output (k halves), RW uint4 per lane:
+  // 4 for H = 2048 (128 uint4 per half), 5 for H = 2304 (144 per half, the last one partial)
+  static_assert(HH % 16 == 0, "hidden size must be a multiple of 16");
+  constexpr int HU = HH / 16, RW = (HU + WAVE - 1) / WAVE;
   const int o = blockIdx.x * 4 + wave / 2, half = wave % 2;
   const bool ok = o < NO;
-  uint4 wv[4];
+  uint4 wv[RW];
   if (ok) {
     const uint16_t* w = (o < A.E) ? A.wg + (size_t)o * H : A.wsg;
 #pragma unroll
-    for (int i = 0; i < 4; i++)
-      wv[i] = *reinterpret_cast<const uint4*>(w + half * (H / 2) + (lane + i * WAVE) * 8);
+    for (int i = 0; i < RW; i++)
+      if (HU % WAVE == 0 || lane + i * WAVE < HU)
+        wv[i] = *reinterpret_cast<const uint4*>(w + half * (H / 2) + (lane + i * WAVE) * 8);
   }
   for (int m0 = 0; m0 < A.M; m0 += RTILE) {
     const int mt = min(RTILE, A.M - m0);
@@ -184,11 +218,13 @@ __global__ __launch_bounds__(NT) void moe_route_kernel(MoeArgs A) {
       float acc = 0.f;
       if (ok) {
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-          float xf[8];
-          unpack_bf16x8(*reinterpret_cast<const uint4*>(xs + q * H + half * (H / 2) +
-                                                         (lane + i * WAVE) * 8), xf);
-          acc += dotw<2>(wv[i], xf);
+        for (int i = 0; i < RW; i++) {
+          if (HU % WAVE == 0 || lane + i * WAVE < HU) {
+            float xf[8];
+            unpack_bf16x8(*reinterpret_cast<const uint4*>(xs + q * H + half * (H / 2) +
+                                                           (lane + i * WAVE) * 8), xf);
+            acc += dotw<2>(wv[i], xf);
+          }
         }
       }
       acc = wave_sum(acc);
@@ -287,13 +323,15 @@ __global__ __launch_bounds__(NT) void moe_route_kernel(MoeArgs A) {
 }
 
 // ---- up: rows of w13 (gate j at even r, up j at odd r) for the pairs of one slot
-template <int KIND>
+template <int KIND, int HH>
 __device__ __forceinline__ void up_body(const MoeArgs A, int e, int blk, int n, const int* prs,
                                         uint16_t* xs, float (*gu)[32]) {
-  constexpr int EPU = KindT<KIND>::EPU, EPT = WPT * EPU;
-  constexpr int TPR = 2048 / EPT;          // 8 (int4), 16 (int8), 32 (bf16)
+  static_assert(tile_ok<KIND, HH>(), "no up tiling for this hidden size");
+  constexpr int EPU = Tile<KIND, HH>::EPU, NW = Tile<KIND, HH>::NW;
+  constexpr int TPR = Tile<KIND, HH>::TPR; // 2048: 8 (int4), 16 (int8), 32 (bf16); 2304: 8
   constexpr int ROWS = NT / TPR;           // 32, 16, 8
   constexpr int JW = ROWS / 2;             // j per workgroup
+  static_assert(ROWS <= 32, "gu holds 32 rows");
   const int t = threadIdx.x, I = A.I, H = A.H;
   if (blk * JW >= I) return;
   const int r = t / TPR, ks = t % TPR;
@@ -301,10 +339,10 @@ __device__ __forceinline__ void up_body(const MoeArgs A, int e, int blk, int n, 
   const bool shared = (e == A.E);
   const size_t row = (shared ? 0 : (size_t)e * 2 * I) + ((r & 1) ? I + j : j);
   // chunk c = i * TPR + ks: lanes next to each other read neighbouring 16 B (coalesced)
-  uint4 wv[WPT];
-  float sc[WPT];
+  uint4 wv[NW];
+  float sc[NW];
 #pragma unroll
-  for (int i = 0; i < WPT; i++) {
+  for (int i = 0; i < NW; i++) {
     const int kc = (i * TPR + ks) * EPU;  // first element of the chunk
     if (KIND == 0) {
       wv[i] = *reinterpret_cast<const uint4*>(A.w13 + row * (H / 2) + kc / 2);
@@ -331,7 +369,7 @@ __device__ __forceinline__ void up_body(const MoeArgs A, int e, int blk, int n, 
     for (int q = 0; q < nt; q++) {
       float acc = 0.f;
 #pragma unroll
-      for (int i = 0; i < WPT; i++) {
+      for (int i = 0; i < NW; i++) {
         float xf[EPU];
 #pragma unroll
         for (int u = 0; u < EPU / 8; u++)
@@ -352,34 +390,38 @@ __device__ __forceinline__ void up_body(const MoeArgs A, int e, int blk, int n, 
   }
 }
 
+template <int HH, int II>
 __global__ __launch_bounds__(NT) void moe_up_kernel(MoeArgs A) {
-  __shared__ __align__(16) uint16_t xs[RTILE * 2048];
+  __shared__ __align__(16) uint16_t xs[RTILE * HH];
   __shared__ float gu[RTILE][32];
   const int s = blockIdx.x;
   if (s >= *A.n_act) return;
   const int e = A.act[s], p0 = A.off[s], n = A.off[s + 1] - p0;
-  if (e < A.E) up_body<0>(A, e, blockIdx.y, n, A.pairs + p0, xs, gu);
-  else if (A.skind == 1) up_body<1>(A, e, blockIdx.y, n, A.pairs + p0, xs, gu);
-  else up_body<2>(A, e, blockIdx.y, n, A.pairs + p0, xs, gu);
+  if (e < A.E) up_body<0, HH>(A, e, blockIdx.y, n, A.pairs + p0, xs, gu);
+  else if constexpr (has_shared_shape<HH, II>()) {
+    if (A.skind == 1) up_body<1, HH>(A, e, blockIdx.y, n, A.pairs + p0, xs, gu);
+    else up_body<2, HH>(A, e, blockIdx.y, n, A.pairs + p0, xs, gu);
+  }
 }
 
 // ---- down: rows d of w2 for the pairs of one slot -> y[pair][d]
-template <int KIND>
+template <int KIND, int II>
 __device__ __forceinline__ void down_body(const MoeArgs A, int e, int blk, int n,
                                           const int* prs, float* hs) {
-  constexpr int EPU = KindT<KIND>::EPU, EPT = WPT * EPU;
-  constexpr int I_ = 512;
-  constexpr int TPR = I_ / EPT;            // 2 (int4), 4 (int8), 8 (bf16)
-  constexpr int ROWS = NT / TPR;           // 128, 64, 32
+  static_assert(tile_ok<KIND, II>(), "no down tiling for this intermediate size");
+  constexpr int EPU = Tile<KIND, II>::EPU, NW = Tile<KIND, II>::NW;
+  constexpr int I_ = II;
+  constexpr int TPR = Tile<KIND, II>::TPR; // 512: 2 (int4), 4 (int8), 8 (bf16); 896: 4
+  constexpr int ROWS = NT / TPR;           // 128, 64, 32; 896: 64
   const int t = threadIdx.x, I = A.I, H = A.H;
   if (blk * ROWS >= H) return;
   const int d = blk * ROWS + t / TPR, ks = t % TPR;
   const bool shared = (e == A.E);
   const size_t row = (shared ? 0 : (size_t)e * H) + d;
-  uint4 wv[WPT];
-  float sc[WPT];
+  uint4 wv[NW];
+  float sc[NW];
 #pragma unroll
-  for (int i = 0; i < WPT; i++) {
+  for (int i = 0; i < NW; i++) {
     const int kc = (i * TPR + ks) * EPU;
     if (KIND == 0) {
       wv[i] = *reinterpret_cast<const uint4*>(A.w2 + row * (I / 2) + kc / 2);
@@ -406,7 +448,7 @@ __device__ __forceinline__ void down_body(const MoeArgs A, int e, int blk, int n
     for (int q = 0; q < nt; q++) {
       float acc = 0.f;
 #pragma unroll
-      for (int i = 0; i < WPT; i++) {
+      for (int i = 0; i < NW; i++) {
         acc += sc[i] * dotw<KIND>(opaque(wv[i]), hs + q * I_ + (i * TPR + ks) * EPU);
         __builtin_amdgcn_sched_barrier(0);
       }
@@ -421,14 +463,17 @@ __device__ __forceinline__ void down_body(const MoeArgs A, int e, int blk, int n
   }
 }
 
+template <int HH, int II>
 __global__ __launch_bounds__(NT) void moe_down_kernel(MoeArgs A) {
-  __shared__ __align__(16) float hs[RTILE * 512];
+  __shared__ __align__(16) float hs[RTILE * II];
   const int s = blockIdx.x;
   if (s >= *A.n_act) return;
   const int e = A.act[s], p0 = A.off[s], n = A.off[s + 1] - p0;
-  if (e < A.E) down_body<0>(A, e, blockIdx.y, n, A.pairs + p0, hs);
-  else if (A.skind == 1) down_body<1>(A, e, blockIdx.y, n, A.pairs + p0, hs);
-  else down_body<2>(A, e, blockIdx.y, n, A.pairs + p0, hs);
+  if (e < A.E) down_body<0, II>(A, e, blockIdx.y, n, A.pairs + p0, hs);
+  else if constexpr (has_shared_shape<HH, II>()) {
+    if (A.skind == 1) down_body<1, II>(A, e, blockIdx.y, n, A.pairs + p0, hs);
+    else down_body<2, II>(A, e, blockIdx.y, n, A.pairs + p0, hs);
+  }
 }
 
 __global__ __launch_bounds__(NT) void moe_finalize_kernel(MoeArgs A) {
@@ -439,6 +484,23 @@ __global__ __launch_bounds__(NT) void moe_finalize_kernel(MoeArgs A) {
   s = rbf(s);
   if (A.skind) s += A.y[(size_t)(m * 9 + 8) * A.H + d];
   A.out[(size_t)m * A.ldo + d] = f2bf(s);
+}
+
+// Launch the four MoE kernels for one built shape. The up and down grids cover the
+// narrowest workgroup of the weight kinds in use: with a shared expert, the bf16 one
+// (4 j, 32 rows per workgroup), else the routed int4 one.
+template <int HH, int II>
+static void moe_launch(const MoeArgs& A, int nout, int slots, hipStream_t stream) {
+  static_assert(II % (NT / Tile<0, HH>::TPR / 2) == 0, "up workgroups must tile I");
+  static_assert(HH % (NT / Tile<0, II>::TPR) == 0, "down workgroups must tile H");
+  hipLaunchKernelGGL((moe_route_kernel<HH>), dim3((nout + 3) / 4), dim3(NT), 0, stream, A);
+  // up: 16 j per block for int4, 8 for int8, 4 for bf16 -> I / 4 blocks at most
+  const int up_y = A.skind ? II / 4 : II / (NT / Tile<0, HH>::TPR / 2);
+  hipLaunchKernelGGL((moe_up_kernel<HH, II>), dim3(slots, up_y), dim3(NT), 0, stream, A);
+  // down: 128 rows per block for int4, 64 for int8, 32 for bf16 -> H / 32 blocks at most
+  const int dn_y = A.skind ? HH / 32 : HH / (NT / Tile<0, II>::TPR);
+  hipLaunchKernelGGL((moe_down_kernel<HH, II>), dim3(slots, dn_y), dim3(NT), 0, stream, A);
+  hipLaunchKernelGGL(moe_finalize_kernel, dim3(A.M, (HH + NT - 1) / NT), dim3(NT), 0, stream, A);
 }
 
 static at::Tensor& route_counter(const at::Device& dev) {
@@ -459,9 +521,17 @@ at::Tensor moe_fused(const at::Tensor& x, const at::Tensor& wg,
   const at::cuda::CUDAGuard guard(x.device());
   auto stream = at::cuda::getCurrentCUDAStream();
   const int M = x.size(0), H = x.size(1), E = wg.size(0), I = w2.size(2) * 2;
-  TORCH_CHECK(H == 2048 && I == 512, "built for hidden 2048 and intermediate 512");
+  const bool qwen4 = H == 2048 && I == 512, mellum = H == 2304 && I == 896;
+  TORCH_CHECK(qwen4 || mellum,
+              "built for hidden/intermediate 2048/512 (Qwen4) and 2304/896 (Mellum), got ", H,
+              "/", I);
+  TORCH_CHECK(qwen4 || shared_kind == 0, "a shared expert is built for 2048/512 only");
   TORCH_CHECK(E <= 256 && topk <= TOPK_MAX && M <= 64, "E <= 256, topk <= 8, M <= 64");
   TORCH_CHECK(group_size >= 32 && group_size % 32 == 0);
+  TORCH_CHECK(H % group_size == 0 && I % group_size == 0, "group size must divide H and I");
+  TORCH_CHECK(w13.dim() == 3 && w13.size(0) == E && w13.size(1) == 2 * I && w13.size(2) * 2 == H &&
+                  w2.dim() == 3 && w2.size(0) == E && w2.size(1) == H && wg.size(1) == H,
+              "expert weights must be uint8 [E, 2I, H/2] and [E, H, I/2]");
   auto opts = x.options();
   auto out = at::empty({M, H}, opts);
   if (M == 0) return out;
@@ -490,13 +560,9 @@ at::Tensor moe_fused(const at::Tensor& x, const at::Tensor& wg,
   A.out = (uint16_t*)out.data_ptr(); A.ldo = out.stride(0);
 
   const int nout = E + (A.wsg ? 1 : 0);
-  hipLaunchKernelGGL(moe_route_kernel, dim3((nout + 3) / 4), dim3(NT), 0, stream, A);
   const int slots = std::min(E, M * (int)topk) + (shared_kind ? 1 : 0);
-  // up: 16 j per block for int4, 8 for int8, 4 for bf16 -> I / 4 blocks at most
-  hipLaunchKernelGGL(moe_up_kernel, dim3(slots, I / 4), dim3(NT), 0, stream, A);
-  // down: 128 rows per block for int4, 64 for int8, 32 for bf16 -> H / 32 blocks at most
-  hipLaunchKernelGGL(moe_down_kernel, dim3(slots, H / 32), dim3(NT), 0, stream, A);
-  hipLaunchKernelGGL(moe_finalize_kernel, dim3(M, (H + NT - 1) / NT), dim3(NT), 0, stream, A);
+  if (qwen4) moe_launch<2048, 512>(A, nout, slots, stream);
+  else moe_launch<2304, 896>(A, nout, slots, stream);
   return out;
 }
 

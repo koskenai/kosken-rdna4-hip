@@ -34,6 +34,10 @@ docker run --device /dev/kfd --device /dev/dri --ipc=host \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
 
+### Mellum (experimental, untested)
+
+On the `mellum-moe` branch the MoE kernels also build for `BarraHome/Mellum2.1-12B-A2.5B-Thinking-W4A16-Kosken` (hidden 2304, expert intermediate 896, 64 experts, top-8, no shared expert), served by the Transformers modeling backend. Not yet checked on a GPU. The log line is `kosken_rdna4: HIP MoE on for Mellum`; `KOSKEN_HIP_MOE_MELLUM=0` keeps the stock path.
+
 ### Inkling 2 Mini
 
 The nightly base runs `thinkingmachines/Inkling-2-Mini` (NVFP4 experts as W4A16 on RDNA4, vllm-project/vllm#70848). The kernels of this repo do not touch it. On one R9700 (32 GB) it needs `--max-num-seqs 16` (the sampler warmup over the 200k vocabulary runs out of memory at the default 256) and fits about 44k tokens of KV cache, so `--max-model-len 32768`; the KV cache must stay BF16 (`--kv-cache-dtype fp8` is refused for Inkling2).
@@ -53,6 +57,7 @@ Switches (environment variables):
 | Variable | Image default | Effect |
 |---|---|---|
 | `KOSKEN_HIP_MOE` | 1 | fused MoE kernels |
+| `KOSKEN_HIP_MOE_MELLUM` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for Mellum (experimental, untested) |
 | `KOSKEN_HIP_HC` | 1 | fused hyper-connection kernels |
 | `KOSKEN_MOE_MAX_M` | 64 | largest token count for the MoE kernels (64 is the kernel limit) |
 | `KOSKEN_HC_MAX_M` | 16 | largest token count for the hyper-connection kernels |

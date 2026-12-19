@@ -3,6 +3,8 @@
 Loaded in every vLLM process through the `vllm.general_plugins` entry point. Switches:
 
 - KOSKEN_HIP_MOE=1       fused MoE block (router, experts, shared expert) for M <= KOSKEN_MOE_MAX_M
+- KOSKEN_HIP_MOE_MELLUM=1  fused MoE block of Mellum (Transformers modeling backend, experimental)
+                         for M <= KOSKEN_MOE_MAX_M; defaults to the value of KOSKEN_HIP_MOE
 - KOSKEN_HIP_HC=1        fused hyper-connection mix for M <= KOSKEN_HC_MAX_M
 - KOSKEN_DRAFT_VOCAB=K   MTP drafter logits on token ids [0, K) only (greedy drafting); 0 = off
 
@@ -12,12 +14,14 @@ torch.compile graph stays valid for any batch size.
 
 vLLM loads general plugins in every process, also in ones without a GPU (`vllm bench`, the
 API server). So register() imports nothing heavy: it installs an import hook, and each patch
-runs right after vLLM itself imports the Qwen4Exp module it changes.
+runs right after vLLM itself imports the module it changes (Qwen4Exp, or the MoE mixin of
+the Transformers modeling backend for Mellum).
 """
 
 import importlib.abc
 import os
 import sys
+import types
 
 import torch
 
@@ -35,17 +39,21 @@ def register() -> None:
         return
     _done = True
     moe = _env_int("KOSKEN_HIP_MOE", 0)
+    mel = _env_int("KOSKEN_HIP_MOE_MELLUM", moe)
     hc = _env_int("KOSKEN_HIP_HC", 0)
     dv = _env_int("KOSKEN_DRAFT_VOCAB", 0)
-    if not (moe or hc or dv):
+    if not (moe or mel or hc or dv):
         return
     from vllm.logger import init_logger
 
     log = init_logger("vllm.kosken_rdna4")
-    _patch_cache_key(moe, hc, dv)
+    _patch_cache_key(moe, mel, hc, dv)
     pkg = "vllm.models.qwen4_exp.amd."
     if moe:
         _on_import(pkg + "model", lambda m: _patch_moe(log, _env_int("KOSKEN_MOE_MAX_M", 64), m))
+    if mel:
+        _on_import("vllm.model_executor.models.transformers.moe",
+                   lambda m: _patch_mellum(log, _env_int("KOSKEN_MOE_MAX_M", 64), m))
     if hc:
         _on_import(pkg + "hyperconnection", lambda m: _patch_hc(log, _env_int("KOSKEN_HC_MAX_M", 16), m))
     if dv:
@@ -111,7 +119,7 @@ def _on_import(name, fn):
 # ---------------------------------------------------------------- compile cache key
 
 
-def _patch_cache_key(moe, hc, dv):
+def _patch_cache_key(moe, mel, hc, dv):
     """Put the switches into vLLM's AOT compile cache key.
 
     The key holds only vLLM's own env vars and config, so without this a graph traced with
@@ -125,7 +133,7 @@ def _patch_cache_key(moe, hc, dv):
         so = hashlib.sha256(f.read()).hexdigest()[:16]
     with open(os.path.abspath(__file__), "rb") as f:
         py = hashlib.sha256(f.read()).hexdigest()[:16]
-    factor = (f"kosken_rdna4 moe={moe}/{_env_int('KOSKEN_MOE_MAX_M', 64)} "
+    factor = (f"kosken_rdna4 moe={moe}/{_env_int('KOSKEN_MOE_MAX_M', 64)} mellum={mel} "
               f"hc={hc}/{_env_int('KOSKEN_HC_MAX_M', 16)} dv={dv} so={so} py={py}")
     stock = caching.aot_compile_hash_factors
 
@@ -264,6 +272,193 @@ def _patch_moe(log, max_m, qm):
     Block.__init__ = __init__
     Block.forward = forward
     log.info("kosken_rdna4: MoE block patched (max M %d)", max_m)
+
+
+# ---------------------------------------------------------------- Mellum MoE (Transformers backend)
+#
+# vLLM serves MellumForCausalLM (and its MTP draft) through the Transformers modeling backend.
+# MoEMixin.replace_modules swaps each MellumSparseMoeBlock's experts for a MoERunner; when its
+# MoEBlockFuser matches (it does for Mellum), the block forward is rewritten to
+# `_run_moe(self.experts, x)` and the runner owns the gate (GateLinear, softmax top-k, renorm).
+# Otherwise the HF forward stays and the HF MellumTopKRouter routes. Both cases end here: after
+# replace_modules, the forward of every Mellum MoE block becomes a custom op that runs
+# kosken_rdna4.moe_fused (no shared expert) for M <= max_m and the saved stock forward above it.
+
+_MELLUM_H, _MELLUM_I = 2304, 896
+
+
+def _mellum_routing(block, runner):
+    """(router weight, top-k, renorm) of a Mellum MoE block, or the reason it cannot use HIP."""
+    rgate = getattr(runner, "gate", None)
+    if rgate is not None:
+        # vLLM routing: GateLinear in the runner, FusedTopKRouter (softmax top-k)
+        router = getattr(runner, "router", None)
+        if type(router).__name__ != "FusedTopKRouter":
+            return f"router {type(router).__name__}"
+        if getattr(router, "scoring_func", None) != "softmax":
+            return f"scoring {getattr(router, 'scoring_func', None)}"
+        if getattr(router, "eplb_state", None) is not None:
+            return "EPLB"
+        if getattr(runner, "shared_expert_gate", None) is not None or getattr(runner, "_shared_experts", None) is not None:
+            return "shared expert"
+        if float(getattr(runner, "routed_scaling_factor", 1.0)) != 1.0:
+            return f"routed_scaling_factor {runner.routed_scaling_factor}"
+        if getattr(rgate, "bias", None) is not None or getattr(rgate, "e_score_correction_bias", None) is not None:
+            return "router bias"
+        od = getattr(rgate, "out_dtype", None)
+        if od not in (None, torch.bfloat16):
+            return f"router logits dtype {od}"
+        if rgate is not getattr(block, "gate", rgate):
+            return "gate of the block is not the runner's gate"
+        return rgate.weight, int(router.top_k), bool(router.renormalize)
+    # HF routing: the block forward calls MellumTopKRouter, the runner gets the top-k ids
+    hgate = getattr(block, "gate", None)
+    if type(hgate).__name__ != "MellumTopKRouter":
+        return f"gate {type(hgate).__name__}"
+    if float(getattr(runner, "routed_scaling_factor", 1.0)) != 1.0:
+        return f"routed_scaling_factor {runner.routed_scaling_factor}"
+    return hgate.weight, int(hgate.top_k), bool(hgate.norm_topk_prob)
+
+
+def _prepare_mellum(block):
+    """Collect the tensors of one Mellum MoE block, or return the reason it cannot use HIP."""
+    runner = block.experts
+    cfg = getattr(runner, "moe_config", None)
+    if cfg is None:
+        return f"experts {type(runner).__name__} are not a MoERunner"
+    if cfg.tp_size != 1 or cfg.ep_size != 1 or cfg.dp_size != 1:
+        return "tensor, expert or data parallel"
+    if cfg.is_sequence_parallel or cfg.moe_parallel_config.enable_eplb:
+        return "sequence parallel or EPLB"
+    if getattr(cfg.activation, "value", cfg.activation) != "silu" or getattr(cfg, "has_bias", False):
+        return f"activation {cfg.activation}, bias {getattr(cfg, 'has_bias', False)}"
+    if getattr(cfg, "is_lora_enabled", False):
+        return "LoRA"
+    ex = next((m for m in runner.modules() if hasattr(m, "w13_weight_packed")), None)
+    if ex is None:
+        return f"no w13_weight_packed under {type(runner).__name__}"
+    qm = getattr(ex, "quant_method", None)
+    if not hasattr(ex, "w13_weight_scale") or not hasattr(ex, "w2_weight_scale"):
+        return f"experts {type(qm).__name__} have no WNA16 weights"
+    if getattr(qm, "num_bits", 4) != 4 or getattr(qm, "symmetric", True) is False:
+        return f"experts {type(qm).__name__}: bits {getattr(qm, 'num_bits', None)}, symmetric {getattr(qm, 'symmetric', None)}"
+    zp = getattr(ex, "w13_weight_zero_point", None)
+    if zp is not None and zp.numel() > 0:
+        return "experts with zero points"
+    if getattr(ex, "w13_bias", None) is not None:
+        return "experts with bias"
+    w13, w2 = ex.w13_weight_packed, ex.w2_weight_packed
+    s13, s2 = ex.w13_weight_scale, ex.w2_weight_scale
+    # Triton WNA16 layout: uint8 [E, 2I, H/2] and [E, H, I/2] (N-first, two int4 codes per byte, code = q + 8)
+    if (w13.dtype != torch.uint8 or w2.dtype != torch.uint8 or w13.dim() != 3 or w2.dim() != 3
+            or not w13.is_contiguous() or not w2.is_contiguous()):
+        return f"w13 {w13.dtype} {tuple(w13.shape)}, w2 {w2.dtype} {tuple(w2.shape)}"
+    E, N2, Hh = w13.shape
+    H, I = Hh * 2, N2 // 2
+    if H != _MELLUM_H or I != _MELLUM_I or E > 256 or tuple(w2.shape) != (E, H, I // 2):
+        return f"shape E={E} H={H} I={I} w2 {tuple(w2.shape)}"
+    if s13.dim() != 3 or s2.dim() != 3 or s13.shape[:2] != (E, 2 * I) or s2.shape[:2] != (E, H):
+        return f"scales {tuple(s13.shape)} {tuple(s2.shape)}"
+    if s13.dtype not in (torch.bfloat16, torch.float16) or s2.dtype != s13.dtype:
+        return f"scale dtype {s13.dtype}/{s2.dtype}"
+    if not s13.is_contiguous() or not s2.is_contiguous():
+        return "scales not contiguous"
+    if H % s13.shape[2] or I % s2.shape[2]:
+        return f"groups {s13.shape[2]} / {s2.shape[2]}"
+    gs = H // s13.shape[2]
+    if I // s2.shape[2] != gs or gs < 32 or gs % 32:
+        return f"group size {gs} (w13) / {I // s2.shape[2]} (w2)"
+    r = _mellum_routing(block, runner)
+    if isinstance(r, str):
+        return r
+    wg, topk, renorm = r
+    if wg.dtype != torch.bfloat16 or tuple(wg.shape) != (E, H) or not wg.is_contiguous():
+        return f"router weight {wg.dtype} {tuple(wg.shape)}"
+    if topk > 8:
+        return f"top_k {topk}"
+    return dict(wg=wg, w13=w13, s13=s13, w2=w2, s2=s2, gs=gs, topk=topk, renorm=renorm, E=E)
+
+
+def _patch_mellum(log, max_m, tm):
+    if not _ops_loaded(log):
+        return
+    from vllm.config import get_current_vllm_config
+    from vllm.forward_context import get_forward_context
+    from vllm.utils.torch_utils import _USE_LAYERNAME, direct_register_custom_op
+
+    def stock(block, x):
+        # the stock forward (HF or rewritten by MoEBlockFuser) takes [batch, seq, H]
+        return block._kosken_stock(x.unsqueeze(0)).reshape(x.shape)
+
+    def run(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+        block = get_forward_context().no_compile_layers[layer_name]
+        k = block._kosken
+        if k is None:
+            k = block._kosken = _prepare_mellum(block)
+            if isinstance(k, str):
+                log.warning("kosken_rdna4: Mellum MoE %s stays stock: %s", block._kosken_prefix, k)
+            else:
+                log.info_once("kosken_rdna4: HIP MoE on for Mellum (E %d, H %d, I %d, top-k %d, "
+                              "group %d) for M <= %d", k["E"], _MELLUM_H, _MELLUM_I, k["topk"],
+                              k["gs"], max_m)
+        if isinstance(k, str) or x.shape[0] > max_m or x.shape[0] == 0:
+            return stock(block, x)
+        if not _USE_LAYERNAME:
+            # the stock path would consume one slot of the per-forward MoE layer counter
+            get_forward_context().moe_layer_index += 1
+        return torch.ops.kosken_rdna4.moe_fused(
+            x.contiguous(), k["wg"], None, k["w13"], k["s13"], k["w2"], k["s2"], k["gs"],
+            k["topk"], k["renorm"], None, None, None, None, 0)
+
+    def fake(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+    direct_register_custom_op(op_name="kosken_mellum_moe_block", op_func=run, fake_impl=fake,
+                              mutates_args=[])
+
+    def forward(self, hidden_states):
+        if hidden_states.shape[-1] != _MELLUM_H:
+            return self._kosken_stock(hidden_states)
+        x = hidden_states.reshape(-1, hidden_states.shape[-1])
+        out = torch.ops.vllm.kosken_mellum_moe_block(x, self._kosken_name)
+        return out.reshape(hidden_states.shape)
+
+    Mixin = tm.MoEMixin
+    stock_replace = Mixin.replace_modules
+
+    def replace_modules(self):
+        stock_replace(self)
+        blocks = [b for b in getattr(self, "mlp_layers", [])
+                  if type(b).__name__ == "MellumSparseMoeBlock"]
+        if not blocks:
+            return
+        ctx = get_current_vllm_config().compilation_config.static_forward_context
+        n = 0
+        for b in blocks:
+            runner = b.experts
+            name = getattr(runner, "layer_name", None)
+            cfg = getattr(runner, "moe_config", None)
+            if name is None or cfg is None:
+                log.warning("kosken_rdna4: Mellum MoE stays stock: experts %s are not a MoERunner",
+                            type(runner).__name__)
+                continue
+            if cfg.is_sequence_parallel:
+                log.warning("kosken_rdna4: Mellum MoE %s stays stock: sequence parallel", name)
+                continue
+            b._kosken = None
+            b._kosken_prefix = name.removesuffix(".experts")
+            b._kosken_name = f"{name}.kosken_moe"
+            if b._kosken_name in ctx:
+                raise ValueError(f"duplicate layer name {b._kosken_name}")
+            ctx[b._kosken_name] = b
+            b._kosken_stock = b.forward  # the fused (instance) forward if MoEBlockFuser rewrote it
+            b.forward = types.MethodType(forward, b)
+            n += 1
+        log.info("kosken_rdna4: Mellum MoE: %d of %d blocks on the HIP path (max M %d)",
+                 n, len(blocks), max_m)
+
+    Mixin.replace_modules = replace_modules
+    log.info("kosken_rdna4: Mellum MoE (Transformers backend) patched (max M %d)", max_m)
 
 
 # ---------------------------------------------------------------- HC
