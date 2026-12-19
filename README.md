@@ -22,15 +22,29 @@ Mean NLL on about 25k tokens of text and code: 1.0448 stock, 1.0462 with the ker
 
 ## Use
 
-The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.35.0.post5005` (the tag `experimental` points to the newest build). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.35.0.post5005 .`
+The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006` (the tag `experimental` points to the newest build). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006 .`
+
+post5006 is built on the vLLM ROCm nightly of 2026-12-19 (vLLM 0.36.0rc1.dev409, commit 9192bb2) plus `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068). The earlier `v0.35.0.post5005` stays on GHCR.
 
 ```sh
 docker run --device /dev/kfd --device /dev/dri --ipc=host \
   -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
-  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.35.0.post5005 \
+  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006 \
   vllm serve BarraHome/Qwen4-35B-A3B-W4A16-Kosken --trust-remote-code \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
+
+### Inkling 2 Mini
+
+The nightly base runs `thinkingmachines/Inkling-2-Mini` (NVFP4 experts as W4A16 on RDNA4, vllm-project/vllm#70848). The kernels of this repo do not touch it. On one R9700 (32 GB) it needs `--max-num-seqs 16` (the sampler warmup over the 200k vocabulary runs out of memory at the default 256) and fits about 44k tokens of KV cache, so `--max-model-len 32768`; the KV cache must stay BF16 (`--kv-cache-dtype fp8` is refused for Inkling2).
+
+```sh
+vllm serve thinkingmachines/Inkling-2-Mini --max-model-len 32768 --max-num-seqs 16 \
+  --reasoning-parser inkling \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":3,"draft_sample_method":"probabilistic"}'
+```
+
+Measured 2026-12-19, one user, five prompts of up to 512 tokens: 60.7 tok/s mean (45 to 83), dspark acceptance 44% (1,429 of 3,255 draft tokens). Images work through the same endpoint.
 
 The vLLM log shows `kosken_rdna4: HIP MoE on` and `kosken_rdna4: HIP hyper-connection mix running` when the kernels run.
 
