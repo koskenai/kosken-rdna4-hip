@@ -75,7 +75,8 @@ static inline const uint16_t* u16(const at::Tensor& t) { return (const uint16_t*
 //
 // The kernels are templates on hidden (HH) and intermediate (II) size. Built shapes:
 //   2048 / 512  Qwen4-35B-A3B, with the shared expert (int8 or bf16)
-//   2304 / 896  Mellum2.1-12B-A2.5B, no shared expert
+//   2304 / 896  Mellum2.1-12B-A2.5B, no shared expert; with group size 128 it runs the WMMA
+//               kernels further down (moe_route_mma, moe_up_mma, moe_down_mma) instead
 
 #define TOPK_MAX 8
 #ifndef RTILE
@@ -486,13 +487,419 @@ __global__ __launch_bounds__(NT) void moe_finalize_kernel(MoeArgs A) {
   A.out[(size_t)m * A.ldo + d] = f2bf(s);
 }
 
+// ---------------------------------------------------------------- MoE with WMMA (Mellum)
+//
+// For the Mellum shape with group size 128, moe_route_mma / moe_up_mma / moe_down_mma replace
+// the four kernels above. Each active expert's weights are read once and multiplied with all
+// the tokens routed to it (up to 16 per pass) on the matrix cores: v_wmma_f32_16x16x16_bf16,
+// tokens as the 16 A rows, weight rows as the 16 B columns. The cost grows with the number of
+// distinct experts, not with M * top-k.
+//
+// Operand layout on gfx12 (wave32): lane l holds A row l%16 and B column l%16, with the 8
+// K values (l/16)*8 .. +7 of the 16-wide step; D[v] of lane l is (row v + 8*(l/16), col l%16).
+// The K order only has to agree between A and B, so in group g (128 K) the lane half hh
+// takes K g*128 + hh*64 + 8j .. +7 in step j = 0..7: 128 B of activations and 32 B of
+// weights per lane, both contiguous.
+//
+// int4 -> bf16 without conversions: (0x4300 | q) is the bf16 of 128 + q, exact. Per group the
+// offset comes out as 136 * (row sum of A), so each group sum is sum(x * (q - 8)) in fp32;
+// times the group scale in fp32 it adds to the result. No bf16 rounding of the dequantized
+// weights. The partial sums over the groups are added in a fixed order: no float atomics.
+
+typedef short v8s_t __attribute__((ext_vector_type(8)));
+typedef float v8f_t __attribute__((ext_vector_type(8)));
+
+// 8 int4 codes (nibble i = element i) -> 8 bf16 of 128 + code
+__device__ __forceinline__ v8s_t dec8_bf16(uint32_t w) {
+  const uint32_t ws = w >> 4;
+  uint4 r;
+  r.x = (__builtin_amdgcn_perm(ws, w, 0x0c040c00u) & 0x000f000fu) | 0x43004300u;
+  r.y = (__builtin_amdgcn_perm(ws, w, 0x0c050c01u) & 0x000f000fu) | 0x43004300u;
+  r.z = (__builtin_amdgcn_perm(ws, w, 0x0c060c02u) & 0x000f000fu) | 0x43004300u;
+  r.w = (__builtin_amdgcn_perm(ws, w, 0x0c070c03u) & 0x000f000fu) | 0x43004300u;
+  return __builtin_bit_cast(v8s_t, r);
+}
+
+#define MMA_GS 128
+
+// The waves of a workgroup split K: wave w takes group w (128 K), so every row of a 16-row
+// weight strip is requested whole and at once. A workgroup walks R tiles of strips; the
+// weights of tile r + 1 are in flight while tile r computes, and each wave loads its slice of
+// the token rows (A) and their sums once. The partial tiles are added over the waves in LDS in
+// a fixed order (deterministic).
+struct MmaA {
+  uint4 av[8];  // this lane's A row (token lane % 16), K g*128 + hh*64 .. +63
+  float sx[8];  // 136 * sum of A rows hh*8 + v over the group (the D rows of this lane)
+  __device__ __forceinline__ void load(const uint16_t* arow, int g) {
+    const int lane = threadIdx.x % WAVE, hh = lane / 16;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      av[j] = arow ? *reinterpret_cast<const uint4*>(arow + g * MMA_GS + hh * 64 + j * 8)
+                   : make_uint4(0, 0, 0, 0);
+    float sl = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      float f[8];
+      unpack_bf16x8(av[j], f);
+      sl += ((f[0] + f[1]) + (f[2] + f[3])) + ((f[4] + f[5]) + (f[6] + f[7]));
+    }
+    // add the two K halves of the row, then fetch the sums of the D rows hh*8 + v
+    sl += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(sl), __float_as_int(sl),
+                                                      0x76543210u, 0xfedcba98u, false, false));
+#pragma unroll
+    for (int v = 0; v < 8; v++) sx[v] = 136.f * __shfl(sl, hh * 8 + v, WAVE);
+  }
+};
+
+template <int NS>
+struct MmaW {
+  uint4 wv[NS][2];
+  float sc[NS];
+  // group g of this lane's rows (32 B each) and their scales
+  __device__ __forceinline__ void load(const uint8_t* const* wrow, const uint16_t* const* srow,
+                                       int s_bf16, int g) {
+    const int hh = (threadIdx.x % WAVE) / 16;
+#pragma unroll
+    for (int t = 0; t < NS; t++) {
+      const uint4* p = reinterpret_cast<const uint4*>(wrow[t] + g * (MMA_GS / 2) + hh * 32);
+      wv[t][0] = p[0];
+      wv[t][1] = p[1];
+      sc[t] = ld_scale(srow[t] + g, s_bf16);
+    }
+  }
+  // part[t] = scale * (A x (W_t + 136)^T - 136 * rowsum(A)) over the group
+  __device__ __forceinline__ void run(const MmaA& A, v8f_t* part) const {
+    v8f_t c[NS];
+#pragma unroll
+    for (int t = 0; t < NS; t++) c[t] = v8f_t{};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const v8s_t a = __builtin_bit_cast(v8s_t, A.av[j]);
+#pragma unroll
+      for (int t = 0; t < NS; t++) {
+        const uint4 w4 = wv[t][j / 4];
+        const uint32_t w = (j % 4 == 0) ? w4.x : (j % 4 == 1) ? w4.y : (j % 4 == 2) ? w4.z : w4.w;
+        c[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, dec8_bf16(w), c[t]);
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < NS; t++)
+#pragma unroll
+      for (int v = 0; v < 8; v++) part[t][v] = sc[t] * (c[t][v] - A.sx[v]);
+  }
+};
+
+// up: grid (I / (R * 16), slot); H / 128 waves; tile r = j (blockIdx.x * R + r) * 16 .. +15,
+// its gate and up strips; h (bf16) [pair, I].
+template <int HH, int II, int R>
+__global__ __launch_bounds__(HH / MMA_GS * WAVE) void moe_up_mma_kernel(MoeArgs A) {
+  constexpr int NW = HH / MMA_GS, NTH = NW * WAVE;
+  __shared__ __align__(16) float red[NW][2][8][WAVE];
+  const int s = blockIdx.y;
+  if (s >= *A.n_act) return;
+  const int e = A.act[s];
+  const int t = threadIdx.x, wave = t / WAVE, lane = t % WAVE, nn = lane % 16;
+  auto rows = [&](int r, const uint8_t** wrow, const uint16_t** srow) {
+    const size_t rg = (size_t)e * 2 * II + (blockIdx.x * R + r) * 16 + nn;
+    wrow[0] = A.w13 + rg * (HH / 2);
+    wrow[1] = A.w13 + (rg + II) * (HH / 2);
+    srow[0] = A.s13 + rg * (HH / MMA_GS);
+    srow[1] = A.s13 + (rg + II) * (HH / MMA_GS);
+  };
+  const uint8_t* wrow[2];
+  const uint16_t* srow[2];
+  MmaW<2> wb[2];
+  rows(0, wrow, srow);
+  wb[0].load(wrow, srow, A.s_bf16, wave);
+  const int p0 = A.off[s], n = A.off[s + 1] - p0;
+  const int* prs = A.pairs + p0;
+  uint16_t* h = reinterpret_cast<uint16_t*>(A.h);
+  for (int q0 = 0; q0 < n; q0 += 16) {
+    const int nt = min(16, n - q0);
+    if (q0) wb[0].load(wrow, srow, A.s_bf16, wave);
+    MmaA a;
+    a.load(nn < nt ? A.x + (size_t)(prs[q0 + nn] / 9) * A.ldx : nullptr, wave);
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      if (r + 1 < R) {
+        const uint8_t* wn[2];
+        const uint16_t* sn[2];
+        rows(r + 1, wn, sn);
+        wb[(r + 1) & 1].load(wn, sn, A.s_bf16, wave);
+      }
+      v8f_t part[2];
+      wb[r & 1].run(a, part);
+      __syncthreads();
+#pragma unroll
+      for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int v = 0; v < 8; v++) red[wave][i][v][lane] = part[i][v];
+      __syncthreads();
+      for (int i = t; i < 256; i += NTH) {
+        const int v = i / WAVE, l = i % WAVE, q = v + 8 * (l / 16);
+        if (q < nt) {
+          float g = 0.f, u = 0.f;
+#pragma unroll
+          for (int w = 0; w < NW; w++) {
+            g += red[w][0][v][l];
+            u += red[w][1][v][l];
+          }
+          h[(size_t)prs[q0 + q] * II + (blockIdx.x * R + r) * 16 + l % 16] =
+              f2bf(silu_f(rbf(g)) * rbf(u));
+        }
+      }
+    }
+  }
+}
+
+// down: grid (H / (R * NTL * 16), slot); I / 128 waves; tile r = NTL strips of 16 rows d;
+// y [pair, H] fp32 = bf16(w * (h . W2[d])). FIN: also the finalize (out), for small M.
+template <int HH, int II, int NTL, int R, bool FIN>
+__global__ __launch_bounds__(II / MMA_GS * WAVE) void moe_down_mma_kernel(MoeArgs A) {
+  constexpr int NW = II / MMA_GS, NTH = NW * WAVE, DB = R * NTL * 16;
+  __shared__ __align__(16) float red[NW][NTL][8][WAVE];
+  const int s = blockIdx.y;
+  const int t = threadIdx.x, wave = t / WAVE, lane = t % WAVE, nn = lane % 16;
+  const int na = *A.n_act;
+  if (s >= na) return;
+  const int e = A.act[s];
+  const int d0 = blockIdx.x * DB;
+  auto rows = [&](int r, const uint8_t** wrow, const uint16_t** srow) {
+#pragma unroll
+    for (int i = 0; i < NTL; i++) {
+      const size_t rr = (size_t)e * HH + d0 + (r * NTL + i) * 16 + nn;
+      wrow[i] = A.w2 + rr * (II / 2);
+      srow[i] = A.s2 + rr * (II / MMA_GS);
+    }
+  };
+  const uint8_t* wrow[NTL];
+  const uint16_t* srow[NTL];
+  MmaW<NTL> wb[2];
+  rows(0, wrow, srow);
+  wb[0].load(wrow, srow, A.s_bf16, wave);
+  const int p0 = A.off[s], n = A.off[s + 1] - p0;
+  const int* prs = A.pairs + p0;
+  const uint16_t* h = reinterpret_cast<const uint16_t*>(A.h);
+  for (int q0 = 0; q0 < n; q0 += 16) {
+    const int nt = min(16, n - q0);
+    if (q0) wb[0].load(wrow, srow, A.s_bf16, wave);
+    MmaA a;
+    a.load(nn < nt ? h + (size_t)prs[q0 + nn] * II : nullptr, wave);
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      if (r + 1 < R) {
+        const uint8_t* wn[NTL];
+        const uint16_t* sn[NTL];
+        rows(r + 1, wn, sn);
+        wb[(r + 1) & 1].load(wn, sn, A.s_bf16, wave);
+      }
+      v8f_t part[NTL];
+      wb[r & 1].run(a, part);
+      __syncthreads();
+#pragma unroll
+      for (int i = 0; i < NTL; i++)
+#pragma unroll
+        for (int v = 0; v < 8; v++) red[wave][i][v][lane] = part[i][v];
+      __syncthreads();
+      for (int i = t; i < NTL * 256; i += NTH) {
+        const int dt = i / 256, v = (i % 256) / WAVE, l = i % WAVE, q = v + 8 * (l / 16);
+        if (q < nt) {
+          float acc = 0.f;
+#pragma unroll
+          for (int w = 0; w < NW; w++) acc += red[w][dt][v][l];
+          const int pc = prs[q0 + q];
+          A.y[(size_t)pc * HH + d0 + (r * NTL + dt) * 16 + l % 16] = rbf(acc * A.pair_w[pc]);
+        }
+      }
+    }
+  }
+  if constexpr (!FIN) return;
+  // finalize, fused: the last active workgroup of this d block adds the top-k rows of y of
+  // every token in a fixed order (counter[1 + d block], reset for the next launch)
+  __shared__ int is_last;
+  __threadfence();
+  __syncthreads();
+  if (t == 0) is_last = atomicAdd(A.counter + 1 + blockIdx.x, 1) == na - 1;
+  __syncthreads();
+  if (!is_last) return;
+  __threadfence();
+  for (int i = t; i < A.M * DB; i += NTH) {
+    const int m = i / DB, d = d0 + i % DB;
+    float acc = 0.f;
+    for (int k = 0; k < A.topk; k++)
+      acc += __builtin_nontemporal_load(A.y + (size_t)(m * 9 + k) * HH + d);
+    A.out[(size_t)m * A.ldo + d] = f2bf(rbf(acc));
+  }
+  if (t == 0) A.counter[1 + blockIdx.x] = 0;
+}
+
+#ifndef MMA_UP_R
+#define MMA_UP_R 4      // up: tiles of 16 j per workgroup
+#endif
+#ifndef MMA_DN_R
+#define MMA_DN_R 4      // down: tiles per workgroup
+#endif
+#ifndef MMA_DN_NTL
+#define MMA_DN_NTL 1    // down: strips of 16 rows d per tile
+#endif
+#ifndef MMA_FIN_MAX_M
+#define MMA_FIN_MAX_M 8 // down: fused finalize up to this M
+#endif
+
+// route for the WMMA path (E <= 64, E % 16 == 0, no shared expert). Same results as
+// moe_route_kernel up to the fp32 order of the router sums.
+// grid (E / 16, ceil(M / 16)): a 16 token x 16 expert tile of bf16 logits per workgroup, the
+// 8 waves split K (H / 8 each) and add their WMMA tiles in a fixed order. The last workgroup
+// does softmax / top-k (by rank: ties go to the lower expert id, as in moe_route_kernel) /
+// renorm, and builds the CSR from per-expert token bitmasks (pairs in token order).
+template <int HH>
+__global__ __launch_bounds__(NT) void moe_route_mma_kernel(MoeArgs A) {
+  constexpr int KW = HH / NWAVES, KH = KW / 2, NS = KH / 8;  // 2304: 288 per wave, 18 steps
+  static_assert(KW % 16 == 0, "K per wave must be a multiple of 16");
+  __shared__ __align__(16) float red[NWAVES][8][32];
+  __shared__ int is_last;
+  const int t = threadIdx.x, wave = t / WAVE, lane = t % WAVE, nn = lane % 16, hh = lane / 16;
+  const int M = A.M, E = A.E, K = A.topk;
+  {
+    const int m = blockIdx.y * 16 + nn, e = blockIdx.x * 16 + nn;
+    const int k0 = wave * KW + hh * KH;
+    uint4 av[NS], bv[NS];
+#pragma unroll
+    for (int i = 0; i < NS; i++) {
+      av[i] = m < M ? *reinterpret_cast<const uint4*>(A.x + (size_t)m * A.ldx + k0 + i * 8)
+                    : make_uint4(0, 0, 0, 0);
+      bv[i] = *reinterpret_cast<const uint4*>(A.wg + (size_t)e * HH + k0 + i * 8);
+    }
+    v8f_t c = {};
+#pragma unroll
+    for (int i = 0; i < NS; i++)
+      c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(__builtin_bit_cast(v8s_t, av[i]),
+                                                           __builtin_bit_cast(v8s_t, bv[i]), c);
+#pragma unroll
+    for (int v = 0; v < 8; v++) red[wave][v][lane] = c[v];
+    __syncthreads();
+    // thread -> (token v + 8 * (lane / 16), expert lane % 16) of the D layout
+    const int v = t / WAVE, l = t % WAVE;
+    float s = 0.f;
+#pragma unroll
+    for (int w = 0; w < NWAVES; w++) s += red[w][v][l];
+    const int mo = blockIdx.y * 16 + v + 8 * (l / 16), eo = blockIdx.x * 16 + l % 16;
+    if (mo < M) A.logits[(size_t)mo * (E + 1) + eo] = rbf(s);
+  }
+
+  __threadfence();
+  __syncthreads();
+  if (t == 0) is_last = (atomicAdd(A.counter, 1) == (int)(gridDim.x * gridDim.y) - 1);
+  __syncthreads();
+  if (!is_last) return;
+  __threadfence();
+
+  __shared__ float probs[NWAVES][64];
+  __shared__ float wsel[64][TOPK_MAX];
+  __shared__ signed char kslot[64][64];
+  __shared__ uint32_t tmask[64][2];
+  __shared__ int scan_tmp[NWAVES];
+  if (t < 64) tmask[t][0] = tmask[t][1] = 0u;
+  __syncthreads();
+  for (int m = wave; m < M; m += NWAVES) {
+    const float* lg = A.logits + (size_t)m * (E + 1);
+    const int e0 = lane, e1 = lane + WAVE;
+    float v0 = e0 < E ? __builtin_nontemporal_load(lg + e0) : -INFINITY;
+    float v1 = e1 < E ? __builtin_nontemporal_load(lg + e1) : -INFINITY;
+    const float mx = wave_max(fmaxf(v0, v1));
+    v0 = e0 < E ? __expf(v0 - mx) : 0.f;
+    v1 = e1 < E ? __expf(v1 - mx) : 0.f;
+    const float s = wave_sum(v0 + v1);
+    v0 = e0 < E ? v0 / s : -1.f;
+    v1 = e1 < E ? v1 / s : -1.f;
+    probs[wave][e0] = v0;
+    probs[wave][e1] = v1;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    int r0 = 0, r1 = 0;
+    for (int i = 0; i < E; i++) {
+      const float p = probs[wave][i];
+      r0 += (p > v0) || (p == v0 && i < e0);
+      r1 += (p > v1) || (p == v1 && i < e1);
+    }
+    __builtin_amdgcn_wave_barrier();
+    if (e0 < E && r0 < K) {
+      wsel[m][r0] = v0;
+      kslot[m][e0] = r0;
+      atomicOr(&tmask[e0][m / 32], 1u << (m % 32));
+    }
+    if (e1 < E && r1 < K) {
+      wsel[m][r1] = v1;
+      kslot[m][e1] = r1;
+      atomicOr(&tmask[e1][m / 32], 1u << (m % 32));
+    }
+  }
+  __syncthreads();
+  if (t < M) {
+    float tsum = 0.f;
+    for (int i = 0; i < K; i++) tsum += wsel[t][i];
+    for (int i = 0; i < K; i++) A.pair_w[t * 9 + i] = A.renorm ? wsel[t][i] / tsum : wsel[t][i];
+    A.pair_w[t * 9 + 8] = 0.f;
+  }
+  const uint32_t lo = t < E ? tmask[t][0] : 0u, hi = t < E ? tmask[t][1] : 0u;
+  const int c = __popc(lo) + __popc(hi);
+  int na, np;
+  const int slot = block_excl_scan(c > 0 ? 1 : 0, scan_tmp, &na);
+  const int off0 = block_excl_scan(c, scan_tmp, &np);
+  if (c > 0) {
+    A.act[slot] = t;
+    A.off[slot] = off0;
+    int o = off0;
+    for (uint32_t b = lo; b; b &= b - 1) {
+      const int m = __builtin_ctz(b);
+      A.pairs[o++] = m * 9 + kslot[m][t];
+    }
+    for (uint32_t b = hi; b; b &= b - 1) {
+      const int m = 32 + __builtin_ctz(b);
+      A.pairs[o++] = m * 9 + kslot[m][t];
+    }
+  }
+  if (t == 0) {
+    A.off[na] = np;
+    *A.n_act = na;
+    *A.counter = 0;
+  }
+}
+
 // Launch the four MoE kernels for one built shape. The up and down grids cover the
 // narrowest workgroup of the weight kinds in use: with a shared expert, the bf16 one
 // (4 j, 32 rows per workgroup), else the routed int4 one.
 template <int HH, int II>
-static void moe_launch(const MoeArgs& A, int nout, int slots, hipStream_t stream) {
+static void moe_launch(const MoeArgs& A, int nout, int slots, hipStream_t stream, bool mma) {
   static_assert(II % (NT / Tile<0, HH>::TPR / 2) == 0, "up workgroups must tile I");
   static_assert(HH % (NT / Tile<0, II>::TPR) == 0, "down workgroups must tile H");
+  if constexpr (!has_shared_shape<HH, II>()) {
+    if (mma) {
+      static_assert(HH % MMA_GS == 0 && II % MMA_GS == 0, "the WMMA path needs group size 128");
+      constexpr int UR = MMA_UP_R, DR = MMA_DN_R, DT = MMA_DN_NTL;
+      static_assert(II % (UR * 16) == 0 && HH % (DR * DT * 16) == 0, "WMMA grids must tile");
+      static_assert(HH / (DR * DT * 16) <= 256, "one finalize counter per down d block");
+      if (A.E % 16 == 0 && A.E <= 64)
+        hipLaunchKernelGGL((moe_route_mma_kernel<HH>), dim3(A.E / 16, (A.M + 15) / 16), dim3(NT),
+                           0, stream, A);
+      else
+        hipLaunchKernelGGL((moe_route_kernel<HH>), dim3((nout + 3) / 4), dim3(NT), 0, stream, A);
+      hipLaunchKernelGGL((moe_up_mma_kernel<HH, II, UR>), dim3(II / (UR * 16), slots),
+                         dim3(HH / MMA_GS * WAVE), 0, stream, A);
+      // the fused finalize is one workgroup per d block: a long tail at large M
+      const dim3 dn_grid(HH / (DR * DT * 16), slots), dn_block(II / MMA_GS * WAVE);
+      if (A.M <= MMA_FIN_MAX_M) {
+        hipLaunchKernelGGL((moe_down_mma_kernel<HH, II, DT, DR, true>), dn_grid, dn_block, 0,
+                           stream, A);
+      } else {
+        hipLaunchKernelGGL((moe_down_mma_kernel<HH, II, DT, DR, false>), dn_grid, dn_block, 0,
+                           stream, A);
+        hipLaunchKernelGGL(moe_finalize_kernel, dim3(A.M, (HH + NT - 1) / NT), dim3(NT), 0, stream, A);
+      }
+      return;
+    }
+  }
   hipLaunchKernelGGL((moe_route_kernel<HH>), dim3((nout + 3) / 4), dim3(NT), 0, stream, A);
   // up: 16 j per block for int4, 8 for int8, 4 for bf16 -> I / 4 blocks at most
   const int up_y = A.skind ? II / 4 : II / (NT / Tile<0, HH>::TPR / 2);
@@ -506,7 +913,8 @@ static void moe_launch(const MoeArgs& A, int nout, int slots, hipStream_t stream
 static at::Tensor& route_counter(const at::Device& dev) {
   static at::Tensor c[16];
   const int i = dev.index() < 0 ? 0 : dev.index();
-  if (!c[i].defined()) c[i] = at::zeros({1}, at::TensorOptions().device(dev).dtype(at::kInt));
+  // [0]: moe_route; [1 + d block]: the fused finalize of moe_down_mma
+  if (!c[i].defined()) c[i] = at::zeros({1 + 256}, at::TensorOptions().device(dev).dtype(at::kInt));
   return c[i];
 }
 
@@ -561,8 +969,12 @@ at::Tensor moe_fused(const at::Tensor& x, const at::Tensor& wg,
 
   const int nout = E + (A.wsg ? 1 : 0);
   const int slots = std::min(E, M * (int)topk) + (shared_kind ? 1 : 0);
-  if (qwen4) moe_launch<2048, 512>(A, nout, slots, stream);
-  else moe_launch<2304, 896>(A, nout, slots, stream);
+  if (qwen4) {
+    moe_launch<2048, 512>(A, nout, slots, stream, false);
+  } else {
+    // WMMA expert kernels (weights read once per active expert) for group size 128
+    moe_launch<2304, 896>(A, nout, slots, stream, group_size == MMA_GS);
+  }
   return out;
 }
 

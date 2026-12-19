@@ -34,9 +34,16 @@ docker run --device /dev/kfd --device /dev/dri --ipc=host \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
 
-### Mellum (experimental, untested)
+### Mellum (experimental)
 
-On the `mellum-moe` branch the MoE kernels also build for `BarraHome/Mellum2.1-12B-A2.5B-Thinking-W4A16-Kosken` (hidden 2304, expert intermediate 896, 64 experts, top-8, no shared expert), served by the Transformers modeling backend. Not yet checked on a GPU. The log line is `kosken_rdna4: HIP MoE on for Mellum`; `KOSKEN_HIP_MOE_MELLUM=0` keeps the stock path.
+On the `mellum-moe` branch the MoE kernels also run `BarraHome/Mellum2.1-12B-A2.5B-Thinking-W4A16-Kosken` (hidden 2304, expert intermediate 896, 64 experts, top-8, no shared expert, int4 groups of 128), served by the Transformers modeling backend. For this shape the experts run on the matrix cores (WMMA): each active expert's weights are read once for all the tokens routed to it, so the cost follows the number of distinct experts, not tokens times top-k. The log line is `kosken_rdna4: HIP MoE on for Mellum`; `KOSKEN_HIP_MOE_MELLUM=0` keeps the stock path.
+
+One MoE layer on the R9700 (`tools/check_ops.py --mellum --bench`, layer 0), HIP vs vLLM's stock Triton WNA16 path, in microseconds:
+
+| M | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| HIP | 47 | 71 | 131 | 223 | 314 | 364 | 402 |
+| vLLM stock | 144 | 196 | 285 | 421 | 592 | 737 | 993 |
 
 ### Inkling 2 Mini
 
@@ -57,9 +64,10 @@ Switches (environment variables):
 | Variable | Image default | Effect |
 |---|---|---|
 | `KOSKEN_HIP_MOE` | 1 | fused MoE kernels |
-| `KOSKEN_HIP_MOE_MELLUM` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for Mellum (experimental, untested) |
+| `KOSKEN_HIP_MOE_MELLUM` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for Mellum (experimental) |
 | `KOSKEN_HIP_HC` | 1 | fused hyper-connection kernels |
 | `KOSKEN_MOE_MAX_M` | 64 | largest token count for the MoE kernels (64 is the kernel limit) |
+| `KOSKEN_MELLUM_MAX_M` | 64 | largest token count for the Mellum MoE kernels (64 is the kernel limit) |
 | `KOSKEN_HC_MAX_M` | 16 | largest token count for the hyper-connection kernels |
 | `KOSKEN_DRAFT_VOCAB` | 0 | MTP draft logits on the first K token ids only. Off: at K=65536 on the R9700 (256K, KV 4.05 GiB) spec_bench greedy goes 172.8 -> 189.5 tok/s but chat sampling 162.0 -> 152.5, and adding the special-token rows [248044, 248320) like Loom does leaves acceptance the same (2.08 chat, 2.19 greedy) and chat slower (102.4) |
 
