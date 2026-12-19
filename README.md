@@ -22,14 +22,14 @@ Mean NLL on about 25k tokens of text and code: 1.0448 stock, 1.0462 with the ker
 
 ## Use
 
-The image on GHCR is `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.35.0.post5005` (the tag `experimental` points to it). The Dockerfile of this repo builds the newer `v0.36.0rc1.post5006`, which is not published: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006 .`
+The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006` (the tag `experimental` points to the newest build). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006 .`
 
-post5006 is built on the vLLM ROCm nightly of 2026-12-19 (vLLM 0.36.0rc1.dev409, commit 9192bb2) plus `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068). `v0.35.0.post5005` was built the same way on vLLM 0.35.0rc1.dev499.
+post5006 is built on the vLLM ROCm nightly of 2026-12-19 (vLLM 0.36.0rc1.dev409, commit 9192bb2) plus `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068). The earlier `v0.35.0.post5005` stays on GHCR.
 
 ```sh
 docker run --device /dev/kfd --device /dev/dri --ipc=host \
   -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
-  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.35.0.post5005 \
+  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006 \
   vllm serve BarraHome/Qwen4-35B-A3B-W4A16-Kosken --trust-remote-code \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
