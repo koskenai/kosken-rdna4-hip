@@ -1,5 +1,5 @@
 # vLLM ROCm image with the kosken_rdna4 kernels and vLLM plugin, for gfx1201 (RDNA4).
-# docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006 .
+# docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5007 .
 # Base: the vLLM ROCm nightly of 2026-12-19 (vLLM 0.36.0rc1.dev409, commit 9192bb2). It has Inkling 2 Mini
 # on RDNA4 (vllm-project/vllm#70848) and the QSA early exit (#73048). patches/qsa-rdna4-tiles.diff adds the
 # RDNA4 QSA launch profile of #72068, still open upstream.

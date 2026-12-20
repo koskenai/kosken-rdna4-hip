@@ -22,21 +22,21 @@ Mean NLL on about 25k tokens of text and code: 1.0448 stock, 1.0462 with the ker
 
 ## Use
 
-The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006` (the tag `experimental` points to the newest build). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006 .`
+The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5007` (the tag `experimental` points to the newest build). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5007 .`
 
-post5006 is built on the vLLM ROCm nightly of 2026-12-19 (vLLM 0.36.0rc1.dev409, commit 9192bb2) plus `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068). The earlier `v0.35.0.post5005` stays on GHCR.
+post5007 is built on the vLLM ROCm nightly of 2026-12-19 (vLLM 0.36.0rc1.dev409, commit 9192bb2) plus `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068). The earlier `v0.35.0.post5005` stays on GHCR.
 
 ```sh
 docker run --device /dev/kfd --device /dev/dri --ipc=host \
   -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
-  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5006 \
+  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5007 \
   vllm serve BarraHome/Qwen4-35B-A3B-W4A16-Kosken --trust-remote-code \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
 
-### Mellum (experimental)
+### Mellum
 
-On the `mellum-moe` branch the MoE kernels also run `BarraHome/Mellum2.1-12B-A2.5B-Thinking-W4A16-Kosken` (hidden 2304, expert intermediate 896, 64 experts, top-8, no shared expert, int4 groups of 128), served by the Transformers modeling backend. For this shape the experts run on the matrix cores (WMMA): each active expert's weights are read once for all the tokens routed to it, so the cost follows the number of distinct experts, not tokens times top-k. The log line is `kosken_rdna4: HIP MoE on for Mellum`; `KOSKEN_HIP_MOE_MELLUM=0` keeps the stock path.
+The MoE kernels also run `BarraHome/Mellum2.1-12B-A2.5B-Thinking-W4A16-Kosken` (hidden 2304, expert intermediate 896, 64 experts, top-8, no shared expert, int4 groups of 128), served by the Transformers modeling backend. For this shape the experts run on the matrix cores (WMMA): each active expert's weights are read once for all the tokens routed to it, so the cost follows the number of distinct experts, not tokens times top-k. The log line is `kosken_rdna4: HIP MoE on for Mellum`; `KOSKEN_HIP_MOE_MELLUM=0` keeps the stock path.
 
 One MoE layer on the R9700 (`tools/check_ops.py --mellum --bench`, layer 0), HIP vs vLLM's stock Triton WNA16 path, in microseconds:
 
@@ -44,6 +44,15 @@ One MoE layer on the R9700 (`tools/check_ops.py --mellum --bench`, layer 0), HIP
 |---|---|---|---|---|---|---|---|
 | HIP | 47 | 71 | 131 | 223 | 314 | 364 | 402 |
 | vLLM stock | 144 | 196 | 285 | 421 | 592 | 737 | 993 |
+
+Served with `--speculative-config '{"method":"mtp","num_speculative_tokens":1}' --gpu-memory-utilization 0.9 --max-model-len 131072 --enable-chunked-prefill --enable-prefix-caching`, `vllm bench serve` on ShareGPT through the chat API (output up to 1536 tokens), output tokens per second per user:
+
+| Concurrent users | 1 | 4 | 8 |
+|---|---|---|---|
+| Thinking, stock | 103.6 | 77.4 | 71.9 |
+| Thinking, HIP | 142.8 | 106.3 | 89.3 |
+| No thinking, stock | 100.8 | 79.0 | 70.1 |
+| No thinking, HIP | 141.3 | 108.0 | 90.4 |
 
 ### Inkling 2 Mini
 
@@ -64,7 +73,7 @@ Switches (environment variables):
 | Variable | Image default | Effect |
 |---|---|---|
 | `KOSKEN_HIP_MOE` | 1 | fused MoE kernels |
-| `KOSKEN_HIP_MOE_MELLUM` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for Mellum (experimental) |
+| `KOSKEN_HIP_MOE_MELLUM` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for Mellum |
 | `KOSKEN_HIP_HC` | 1 | fused hyper-connection kernels |
 | `KOSKEN_MOE_MAX_M` | 64 | largest token count for the MoE kernels (64 is the kernel limit) |
 | `KOSKEN_MELLUM_MAX_M` | 64 | largest token count for the Mellum MoE kernels (64 is the kernel limit) |
