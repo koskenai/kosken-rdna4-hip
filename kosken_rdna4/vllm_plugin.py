@@ -56,6 +56,8 @@ def register() -> None:
     if mel:
         _on_import("vllm.model_executor.models.transformers.moe",
                    lambda m: _patch_mellum(log, _env_int("KOSKEN_MELLUM_MAX_M", 64), m))
+        _on_import("vllm.model_executor.models.mellum",
+                   lambda m: _patch_mellum_native(log, _env_int("KOSKEN_MELLUM_MAX_M", 64), m))
     if hc:
         _on_import(pkg + "hyperconnection", lambda m: _patch_hc(log, _env_int("KOSKEN_HC_MAX_M", 16), m))
     if dv:
@@ -381,14 +383,20 @@ def _prepare_mellum(block):
     return dict(wg=wg, w13=w13, s13=s13, w2=w2, s2=s2, gs=gs, topk=topk, renorm=renorm, E=E)
 
 
-def _patch_mellum(log, max_m, tm):
-    if not _ops_loaded(log):
-        return
-    from vllm.config import get_current_vllm_config
+_mellum_op_done: list = []
+
+
+def _mellum_op(log, max_m):
+    """Register torch.ops.vllm.kosken_mellum_moe_block once; return the block forward that calls it."""
+    if _mellum_op_done:
+        return _mellum_op_done[0]
     from vllm.forward_context import get_forward_context
     from vllm.utils.torch_utils import _USE_LAYERNAME, direct_register_custom_op
 
     def stock(block, x):
+        if block._kosken_native:
+            # the native vLLM block takes [tokens, H]
+            return block._kosken_stock(x)
         # the stock forward (HF or rewritten by MoEBlockFuser) takes [batch, seq, H]
         return block._kosken_stock(x.unsqueeze(0)).reshape(x.shape)
 
@@ -425,6 +433,57 @@ def _patch_mellum(log, max_m, tm):
         out = torch.ops.vllm.kosken_mellum_moe_block(x, self._kosken_name)
         return out.reshape(hidden_states.shape)
 
+    _mellum_op_done.append(forward)
+    return forward
+
+
+def _mellum_register_block(b, name, forward, ctx, native):
+    b._kosken = None
+    b._kosken_native = native
+    b._kosken_prefix = name.removesuffix(".experts")
+    b._kosken_name = f"{name}.kosken_moe"
+    if b._kosken_name in ctx:
+        raise ValueError(f"duplicate layer name {b._kosken_name}")
+    ctx[b._kosken_name] = b
+    b._kosken_stock = b.forward  # the fused (instance) forward if MoEBlockFuser rewrote it
+    b.forward = types.MethodType(forward, b)
+
+
+def _patch_mellum_native(log, max_m, mm):
+    """Native vLLM Mellum (vllm/model_executor/models/mellum.py): HIP path for its MoE blocks."""
+    if not _ops_loaded(log):
+        return
+    from vllm.config import get_current_vllm_config
+
+    forward = _mellum_op(log, max_m)
+    Block = mm.MellumSparseMoeBlock
+    stock_init = Block.__init__
+
+    def __init__(self, *args, **kwargs):
+        stock_init(self, *args, **kwargs)
+        runner = self.experts
+        name = getattr(runner, "layer_name", None)
+        if name is None or getattr(runner, "moe_config", None) is None:
+            log.warning("kosken_rdna4: Mellum MoE stays stock: experts %s are not a MoERunner",
+                        type(runner).__name__)
+            return
+        if self.is_sequence_parallel:
+            log.warning("kosken_rdna4: Mellum MoE %s stays stock: sequence parallel", name)
+            return
+        ctx = get_current_vllm_config().compilation_config.static_forward_context
+        _mellum_register_block(self, name, forward, ctx, native=True)
+        log.info_once("kosken_rdna4: Mellum MoE (native) blocks on the HIP path (max M %d)", max_m)
+
+    Block.__init__ = __init__
+    log.info("kosken_rdna4: Mellum MoE (native) patched (max M %d)", max_m)
+
+
+def _patch_mellum(log, max_m, tm):
+    if not _ops_loaded(log):
+        return
+    from vllm.config import get_current_vllm_config
+
+    forward = _mellum_op(log, max_m)
     Mixin = tm.MoEMixin
     stock_replace = Mixin.replace_modules
 
@@ -447,14 +506,7 @@ def _patch_mellum(log, max_m, tm):
             if cfg.is_sequence_parallel:
                 log.warning("kosken_rdna4: Mellum MoE %s stays stock: sequence parallel", name)
                 continue
-            b._kosken = None
-            b._kosken_prefix = name.removesuffix(".experts")
-            b._kosken_name = f"{name}.kosken_moe"
-            if b._kosken_name in ctx:
-                raise ValueError(f"duplicate layer name {b._kosken_name}")
-            ctx[b._kosken_name] = b
-            b._kosken_stock = b.forward  # the fused (instance) forward if MoEBlockFuser rewrote it
-            b.forward = types.MethodType(forward, b)
+            _mellum_register_block(b, name, forward, ctx, native=False)
             n += 1
         log.info("kosken_rdna4: Mellum MoE: %d of %d blocks on the HIP path (max M %d)",
                  n, len(blocks), max_m)
