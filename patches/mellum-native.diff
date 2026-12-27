@@ -1,0 +1,548 @@
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index 58a6d75c73..578e2e5094 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -90,6 +90,7 @@ MTPModelTypes = Literal[
+     "nemotron_shortcut_mtp",
+     "exaone_moe_mtp",
+     "exaone4_5_mtp",
++    "mellum_mtp",
+     "qwen3_next_mtp",
+     "qwen4_exp_mtp",
+     "qwen3_5_mtp",
+@@ -1125,6 +1126,11 @@ class SpeculativeConfig:
+                 {"n_predict": n_predict, "architectures": ["NemotronHMTPModel"]}
+             )
+ 
++        if hf_config.model_type == "mellum":
++            hf_config.model_type = "mellum_mtp"
++        if hf_config.model_type == "mellum_mtp":
++            n_predict = getattr(hf_config, "num_nextn_predict_layers", None)
++            hf_config.update({"n_predict": n_predict, "architectures": ["MellumMTP"]})
+         if hf_config.model_type == "qwen3_next":
+             hf_config.model_type = "qwen3_next_mtp"
+         if hf_config.model_type == "qwen3_next_mtp":
+diff --git a/vllm/model_executor/models/mellum.py b/vllm/model_executor/models/mellum.py
+new file mode 100644
+index 0000000000..3bfbdf8b13
+--- /dev/null
++++ b/vllm/model_executor/models/mellum.py
+@@ -0,0 +1,301 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Inference-only Mellum model (JetBrains Mellum 2.x MoE).
++
++Mellum is Qwen3-MoE attention (per-head q/k RMSNorm) and routing (softmax
++top-k, renormalized, no shared expert) with two kinds of attention layers:
++sliding window and full attention, each with its own rotary embedding
++(`config.rope_parameters` is keyed by layer type). `mlp_layer_types` makes a
++layer dense or sparse. Its single MTP layer is served by `mellum_mtp.py`.
++"""
++
++from collections.abc import Iterable
++from typing import Any
++
++import torch
++from torch import nn
++
++from vllm.compilation.decorators import support_torch_compile
++from vllm.config import CacheConfig, VllmConfig
++from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
++from vllm.model_executor.layers.attention import Attention
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.rotary_embedding import get_rope
++from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
++from vllm.sequence import IntermediateTensors
++
++from .interfaces import MixtureOfExperts, SupportsLoRA, SupportsPP, SupportsQuant
++from .qwen3_moe import Qwen3MoeMLP, Qwen3MoeModel, Qwen3MoeSparseMoeBlock
++from .utils import (
++    AutoWeightsLoader,
++    PPMissingLayer,
++    extract_layer_index,
++    maybe_prefix,
++)
++
++
++class MellumSparseMoeBlock(Qwen3MoeSparseMoeBlock):
++    """Softmax top-k routing, renormalized when `norm_topk_prob`, no shared expert."""
++
++
++def mellum_rope_parameters(config, layer_type: str) -> dict[str, Any]:
++    """The rotary embedding parameters of one layer type.
++
++    `rope_parameters` is keyed by layer type (`full_attention` uses YaRN,
++    `sliding_attention` the default rope). A flat dict applies to every layer.
++    """
++    rope = getattr(config, "rope_parameters", None) or {}
++    if any(isinstance(v, dict) for v in rope.values()):
++        rope = rope.get(layer_type) or rope["full_attention"]
++    return dict(rope)
++
++
++class MellumAttention(nn.Module):
++    def __init__(
++        self,
++        config,
++        layer_type: str,
++        cache_config: CacheConfig | None = None,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.hidden_size = config.hidden_size
++        tp_size = get_tensor_model_parallel_world_size()
++        self.total_num_heads = config.num_attention_heads
++        assert self.total_num_heads % tp_size == 0
++        self.num_heads = self.total_num_heads // tp_size
++        self.total_num_kv_heads = config.num_key_value_heads
++        if self.total_num_kv_heads >= tp_size:
++            assert self.total_num_kv_heads % tp_size == 0
++        else:
++            assert tp_size % self.total_num_kv_heads == 0
++        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
++        self.head_dim = getattr(config, "head_dim", None) or (
++            self.hidden_size // self.total_num_heads
++        )
++        self.q_size = self.num_heads * self.head_dim
++        self.kv_size = self.num_kv_heads * self.head_dim
++        self.scaling = self.head_dim**-0.5
++
++        self.qkv_proj = QKVParallelLinear(
++            self.hidden_size,
++            self.head_dim,
++            self.total_num_heads,
++            self.total_num_kv_heads,
++            bias=getattr(config, "attention_bias", False),
++            quant_config=quant_config,
++            prefix=f"{prefix}.qkv_proj",
++        )
++        self.o_proj = RowParallelLinear(
++            self.total_num_heads * self.head_dim,
++            self.hidden_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.o_proj",
++        )
++        self.rotary_emb = get_rope(
++            self.head_dim,
++            max_position=config.max_position_embeddings,
++            rope_parameters=mellum_rope_parameters(config, layer_type),
++        )
++        sliding_window = (
++            config.sliding_window if layer_type == "sliding_attention" else None
++        )
++        self.attn = Attention(
++            self.num_heads,
++            self.head_dim,
++            self.scaling,
++            num_kv_heads=self.num_kv_heads,
++            cache_config=cache_config,
++            quant_config=quant_config,
++            per_layer_sliding_window=sliding_window,
++            prefix=f"{prefix}.attn",
++        )
++        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
++        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
++
++    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor):
++        qkv, _ = self.qkv_proj(hidden_states)
++        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++        q = self.q_norm(q.view(*q.shape[:-1], -1, self.head_dim)).view(q.shape)
++        k = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim)).view(k.shape)
++        q, k = self.rotary_emb(positions, q, k)
++        attn_output = self.attn(q, k, v)
++        output, _ = self.o_proj(attn_output)
++        return output
++
++
++class MellumDecoderLayer(nn.Module):
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        prefix: str = "",
++        layer_type: str | None = None,
++        mlp_type: str | None = None,
++    ) -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_text_config
++        quant_config = vllm_config.quant_config
++        if layer_type is None or mlp_type is None:
++            idx = extract_layer_index(prefix)
++            layer_types = getattr(config, "layer_types", None)
++            mlp_types = getattr(config, "mlp_layer_types", None)
++            layer_type = layer_type or (
++                layer_types[idx] if layer_types else "full_attention"
++            )
++            mlp_type = mlp_type or (mlp_types[idx] if mlp_types else "sparse")
++
++        self.self_attn = MellumAttention(
++            config,
++            layer_type,
++            cache_config=vllm_config.cache_config,
++            quant_config=quant_config,
++            prefix=f"{prefix}.self_attn",
++        )
++        if mlp_type == "sparse":
++            self.mlp = MellumSparseMoeBlock(
++                vllm_config=vllm_config, prefix=f"{prefix}.mlp"
++            )
++        else:
++            self.mlp = Qwen3MoeMLP(
++                hidden_size=config.hidden_size,
++                intermediate_size=config.intermediate_size,
++                hidden_act=config.hidden_act,
++                quant_config=quant_config,
++                prefix=f"{prefix}.mlp",
++            )
++        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        self.post_attention_layernorm = RMSNorm(
++            config.hidden_size, eps=config.rms_norm_eps
++        )
++
++    def forward(
++        self,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        residual: torch.Tensor | None,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        if residual is None:
++            residual = hidden_states
++            hidden_states = self.input_layernorm(hidden_states)
++        else:
++            hidden_states, residual = self.input_layernorm(hidden_states, residual)
++        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
++        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
++        hidden_states = self.mlp(hidden_states)
++        return hidden_states, residual
++
++
++@support_torch_compile
++class MellumModel(Qwen3MoeModel):
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
++        super().__init__(
++            vllm_config=vllm_config,
++            prefix=prefix,
++            decoder_layer_type=MellumDecoderLayer,
++        )
++
++
++class MellumForCausalLM(
++    nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts, SupportsQuant
++):
++    hf_to_vllm_mapper = Qwen3MoeModel.hf_to_vllm_mapper
++    packed_modules_mapping = {
++        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
++        "gate_up_proj": ["gate_proj", "up_proj"],
++    }
++    embedding_modules = {
++        "embed_tokens": "input_embeddings",
++        "lm_head": "output_embeddings",
++    }
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
++        super().__init__()
++        config = vllm_config.model_config.hf_text_config
++        quant_config = vllm_config.quant_config
++        self.config = config
++        self.quant_config = quant_config
++        self.model = MellumModel(
++            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
++        )
++        if get_pp_group().is_last_rank:
++            self.lm_head = ParallelLMHead(
++                config.vocab_size,
++                config.hidden_size,
++                quant_config=quant_config,
++                prefix=maybe_prefix(prefix, "lm_head"),
++            )
++            if config.tie_word_embeddings:
++                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
++        else:
++            self.lm_head = PPMissingLayer()
++        self.logits_processor = LogitsProcessor(config.vocab_size)
++        self.make_empty_intermediate_tensors = (
++            self.model.make_empty_intermediate_tensors
++        )
++        self.set_moe_parameters()
++
++    def set_moe_parameters(self) -> None:
++        self.moe_layers = []
++        example = None
++        for layer in self.model.layers:
++            if isinstance(layer, MellumDecoderLayer) and isinstance(
++                layer.mlp, MellumSparseMoeBlock
++            ):
++                example = layer.mlp
++                self.moe_layers.append(layer.mlp.experts)
++        self.num_moe_layers = len(self.moe_layers)
++        self.num_expert_groups = 1
++        self.num_shared_experts = 0
++        if example is None:
++            # Every layer of this pipeline stage is dense
++            self.num_logical_experts = self.num_physical_experts = 0
++            self.num_local_physical_experts = self.num_routed_experts = 0
++            self.num_redundant_experts = 0
++            return
++        self.num_logical_experts = example.n_logical_experts
++        self.num_physical_experts = example.n_physical_experts
++        self.num_local_physical_experts = example.n_local_physical_experts
++        self.num_routed_experts = example.n_routed_experts
++        self.num_redundant_experts = example.n_redundant_experts
++
++    def update_physical_experts_metadata(
++        self, num_physical_experts: int, num_local_physical_experts: int
++    ) -> None:
++        assert self.num_local_physical_experts == num_local_physical_experts
++        self.num_physical_experts = num_physical_experts
++        self.num_local_physical_experts = num_local_physical_experts
++        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
++        for layer in self.model.layers:
++            if isinstance(layer, MellumDecoderLayer) and isinstance(
++                layer.mlp, MellumSparseMoeBlock
++            ):
++                moe = layer.mlp
++                moe.n_local_physical_experts = num_local_physical_experts
++                moe.n_physical_experts = num_physical_experts
++                moe.n_redundant_experts = self.num_redundant_experts
++                moe.experts.update_expert_map()
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.model.embed_input_ids(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor | IntermediateTensors:
++        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
++
++    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        return self.logits_processor(self.lm_head, hidden_states)
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        # The MTP layer (`mtp.*`) is loaded by the MellumMTP draft model
++        loader = AutoWeightsLoader(self, ignore_unexpected_prefixes=["mtp."])
++        return loader.load_weights(weights)
+diff --git a/vllm/model_executor/models/mellum_mtp.py b/vllm/model_executor/models/mellum_mtp.py
+new file mode 100644
+index 0000000000..0db6a4c8f1
+--- /dev/null
++++ b/vllm/model_executor/models/mellum_mtp.py
+@@ -0,0 +1,183 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Inference-only Mellum MTP draft model.
++
++The checkpoint stores one MTP layer under `mtp.`: `pre_fc_norm_embedding`,
++`pre_fc_norm_hidden`, `fc` (on `[norm(embedding), norm(hidden)]`), a Mellum
++decoder layer (`layers.0`) and a final `norm`. The draft shares the target's
++embedding and LM head.
++"""
++
++from collections.abc import Iterable
++
++import torch
++from torch import nn
++
++from vllm.compilation.decorators import support_torch_compile
++from vllm.config import VllmConfig
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import ColumnParallelLinear
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    ParallelLMHead,
++    VocabParallelEmbedding,
++)
++from vllm.sequence import IntermediateTensors
++
++from .interfaces import MixtureOfExperts
++from .mellum import MellumDecoderLayer, MellumSparseMoeBlock
++from .qwen3_moe import Qwen3MoeModel
++from .utils import AutoWeightsLoader, maybe_prefix
++
++
++@support_torch_compile
++class MellumMultiTokenPredictor(nn.Module):
++    hf_to_vllm_mapper = Qwen3MoeModel.hf_to_vllm_mapper
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
++        super().__init__()
++        config = vllm_config.model_config.hf_text_config
++        self.config = config
++        self.num_mtp_layers = getattr(config, "num_nextn_predict_layers", 1) or 1
++        self.embed_tokens = VocabParallelEmbedding(
++            config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
++        )
++        self.fc = ColumnParallelLinear(
++            config.hidden_size * 2,
++            config.hidden_size,
++            gather_output=True,
++            bias=False,
++            return_bias=False,
++            quant_config=vllm_config.quant_config,
++            prefix=f"{prefix}.fc",
++        )
++        layer_types = getattr(config, "mtp_layer_types", None) or [
++            "sliding_attention"
++        ] * self.num_mtp_layers
++        mlp_types = getattr(config, "mtp_mlp_layer_types", None) or [
++            "sparse"
++        ] * self.num_mtp_layers
++        self.layers = nn.ModuleList(
++            MellumDecoderLayer(
++                vllm_config,
++                prefix=f"{prefix}.layers.{idx}",
++                layer_type=layer_types[idx],
++                mlp_type=mlp_types[idx],
++            )
++            for idx in range(self.num_mtp_layers)
++        )
++        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        self.pre_fc_norm_hidden = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        self.pre_fc_norm_embedding = RMSNorm(
++            config.hidden_size, eps=config.rms_norm_eps
++        )
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.embed_tokens(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++        spec_step_idx: int = 0,
++    ) -> torch.Tensor:
++        if inputs_embeds is None:
++            inputs_embeds = self.embed_input_ids(input_ids)
++        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
++        hidden_states = self.pre_fc_norm_hidden(hidden_states)
++        hidden_states = self.fc(torch.cat([inputs_embeds, hidden_states], dim=-1))
++        layer = self.layers[spec_step_idx % self.num_mtp_layers]
++        hidden_states, residual = layer(positions, hidden_states, None)
++        hidden_states, _ = self.norm(hidden_states, residual)
++        return hidden_states
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        loader = AutoWeightsLoader(self)
++        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++
++
++class MellumMTP(nn.Module, MixtureOfExperts):
++    packed_modules_mapping = {
++        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
++        "gate_up_proj": ["gate_proj", "up_proj"],
++    }
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
++        super().__init__()
++        config = vllm_config.model_config.hf_text_config
++        self.config = config
++        self.quant_config = vllm_config.quant_config
++        self.model = MellumMultiTokenPredictor(
++            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "mtp")
++        )
++        self.lm_head = ParallelLMHead(
++            config.vocab_size,
++            config.hidden_size,
++            quant_config=self.quant_config,
++            prefix=maybe_prefix(prefix, "lm_head"),
++        )
++        self.logits_processor = LogitsProcessor(config.vocab_size)
++
++        self.moe_layers = [
++            layer.mlp.experts
++            for layer in self.model.layers
++            if isinstance(layer.mlp, MellumSparseMoeBlock)
++        ]
++        example = next(
++            (
++                layer.mlp
++                for layer in self.model.layers
++                if isinstance(layer.mlp, MellumSparseMoeBlock)
++            ),
++            None,
++        )
++        self.num_moe_layers = len(self.moe_layers)
++        self.num_expert_groups = 1
++        self.num_shared_experts = 0
++        self.num_logical_experts = example.n_logical_experts if example else 0
++        self.num_physical_experts = example.n_physical_experts if example else 0
++        self.num_local_physical_experts = (
++            example.n_local_physical_experts if example else 0
++        )
++        self.num_routed_experts = example.n_routed_experts if example else 0
++        self.num_redundant_experts = example.n_redundant_experts if example else 0
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.model.embed_input_ids(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++        spec_step_idx: int = 0,
++    ) -> torch.Tensor:
++        return self.model(
++            input_ids,
++            positions,
++            hidden_states,
++            intermediate_tensors,
++            inputs_embeds,
++            spec_step_idx,
++        )
++
++    def compute_logits(
++        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
++    ) -> torch.Tensor | None:
++        return self.logits_processor(self.lm_head, hidden_states)
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        def remap(weights):
++            for name, weight in weights:
++                if name.startswith("mtp."):
++                    yield name.replace("mtp.", "model.", 1), weight
++                elif "embed_tokens" in name or name.startswith("lm_head"):
++                    yield name, weight
++
++        loader = AutoWeightsLoader(self)
++        return loader.load_weights(remap(weights))
+diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
+index 363ed0308b..4ca3a6bab3 100644
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -212,6 +212,7 @@ _TEXT_GENERATION_MODELS = {
+     "PhiMoEForCausalLM": ("phimoe", "PhiMoEForCausalLM"),
+     "Plamo3ForCausalLM": ("plamo3", "Plamo3ForCausalLM"),
+     "Qwen3ForCausalLM": ("qwen3", "Qwen3ForCausalLM"),
++    "MellumForCausalLM": ("mellum", "MellumForCausalLM"),
+     "Qwen3MoeForCausalLM": ("qwen3_moe", "Qwen3MoeForCausalLM"),
+     "Qwen3_5ForCausalLM": ("vllm.models.qwen3_5", "Qwen3_5ForCausalLM"),
+     "Qwen3_5MoeForCausalLM": ("vllm.models.qwen3_5", "Qwen3_5MoeForCausalLM"),
+@@ -821,6 +822,7 @@ _SPECULATIVE_DECODING_MODELS = {
+     "Glm5NextMTPModel": ("vllm.models.glm5next", "Glm5NextMTP"),
+     "OpenPanguMTPModel": ("openpangu_mtp", "OpenPanguMTP"),
+     "ParseAuxMTPModel": ("nemotron_parse3_5_mtp", "ParseAuxMTPModel"),
++    "MellumMTP": ("mellum_mtp", "MellumMTP"),
+     "Qwen3NextMTP": ("qwen3_next_mtp", "Qwen3NextMTP"),
+     "Step5MTP": ("vllm.models.step5", "Step5MTP"),
+     "Qwen4ExpMTP": ("vllm.models.qwen4_exp", "Qwen4ExpMTP"),
+@@ -854,7 +856,6 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
+     "Jais2ForCausalLM": ("transformers", "TransformersForCausalLM"),
+     "Kolibri1ForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
+     "LlamaForCausalLM": ("transformers", "TransformersForCausalLM"),
+-    "MellumForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
+     "ModernBertDecoderForCausalLM": ("transformers", "TransformersForCausalLM"),
+     "NanbeigeForCausalLM": ("transformers", "TransformersForCausalLM"),
+     "OlmoForCausalLM": ("transformers", "TransformersForCausalLM"),

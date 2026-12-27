@@ -1,15 +1,20 @@
 # vLLM ROCm image with the kosken_rdna4 kernels and vLLM plugin, for gfx1201 (RDNA4).
-# docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5007 .
-# Base: the vLLM ROCm nightly of 2026-12-19 (vLLM 0.36.0rc1.dev409, commit 9192bb2). It has Inkling 2 Mini
+# docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5008 .
+# Base: the vLLM ROCm nightly of 2026-12-26 (vLLM 0.36.0rc1.dev879, commit 20a55df). It has Inkling 2 Mini
 # on RDNA4 (vllm-project/vllm#70848) and the QSA early exit (#73048). patches/qsa-rdna4-tiles.diff adds the
-# RDNA4 QSA launch profile of #72068, still open upstream.
-ARG BASE=vllm/vllm-openai-rocm:nightly-rocm101-9192bb291ca9f67c264152a46458a9dbf97daf48
+# RDNA4 QSA launch profile of #72068, still open upstream. patches/mellum-native.diff adds a native Mellum
+# model and its MTP draft (vLLM serves Mellum through the Transformers backend, with an uncompiled MTP).
+ARG BASE=vllm/vllm-openai-rocm:nightly-rocm101-20a55dfe0f4bf30a7a519990d9515922264f5772
 FROM ${BASE}
 COPY patches/qsa-rdna4-tiles.diff /tmp/qsa-rdna4-tiles.diff
 RUN patch -p1 -d / < /tmp/qsa-rdna4-tiles.diff && rm /tmp/qsa-rdna4-tiles.diff \
  && python3 -m py_compile /usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/amd/ops/qsa.py
+COPY patches/mellum-native.diff /tmp/mellum-native.diff
+RUN patch -p1 -d /usr/local/lib/python3.14/dist-packages < /tmp/mellum-native.diff && rm /tmp/mellum-native.diff \
+ && cd /usr/local/lib/python3.14/dist-packages/vllm && python3 -m py_compile model_executor/models/mellum.py \
+    model_executor/models/mellum_mtp.py model_executor/models/registry.py config/speculative.py
 LABEL org.opencontainers.image.source="https://github.com/koskenai/kosken-rdna4-hip" \
-      org.opencontainers.image.description="vLLM ROCm with the kosken-rdna4 HIP kernels for Qwen4-35B-A3B on RDNA4 (gfx1201); runs Inkling 2 Mini too. Experimental." \
+      org.opencontainers.image.description="vLLM ROCm with the kosken-rdna4 HIP kernels for Qwen4-35B-A3B on RDNA4 (gfx1201); runs Inkling 2 Mini and native Mellum too. Experimental." \
       org.opencontainers.image.licenses="MIT"
 COPY pyproject.toml LICENSE README.md /opt/kosken-rdna4/
 COPY csrc /opt/kosken-rdna4/csrc
