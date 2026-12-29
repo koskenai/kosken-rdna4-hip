@@ -22,14 +22,14 @@ Mean NLL on about 25k tokens of text and code: 1.0448 stock, 1.0462 with the ker
 
 ## Use
 
-The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5008` (the tag `experimental` points to the newest build). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5008 .`
+The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5012` (it adds MiniCPM5-15B-A2.5B; the tag `experimental` still points to post5008). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5012 .`
 
-post5008 is built on the vLLM ROCm nightly of 2026-12-26 (vLLM 0.36.0rc1.dev879, commit 20a55df) plus two patches: `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068) and `patches/mellum-native.diff` (a native Mellum model and its MTP draft, see below). The base is a nightly and not the `v0.36.0` release because the release was cut from main on 2026-12-15 and lacks the QSA early exit (vllm-project/vllm#73048). The earlier `v0.36.0rc1.post5007` and `v0.35.0.post5005` stay on GHCR.
+post5012 is built on the vLLM ROCm nightly of 2026-12-26 (vLLM 0.36.0rc1.dev879, commit 20a55df) plus three patches: `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068) and `patches/mellum-native.diff` (a native Mellum model and its MTP draft, see below), and `patches/minicpm5.diff` (MiniCPM5 on AMD, see below). The base is a nightly and not the `v0.36.0` release because the release was cut from main on 2026-12-15 and lacks the QSA early exit (vllm-project/vllm#73048). The earlier `v0.36.0rc1.post5008`, `v0.36.0rc1.post5007` and `v0.35.0.post5005` stay on GHCR.
 
 ```sh
 docker run --device /dev/kfd --device /dev/dri --ipc=host \
   -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
-  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5008 \
+  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5012 \
   vllm serve BarraHome/Qwen4-35B-A3B-W4A16-Kosken --trust-remote-code \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
@@ -65,6 +65,34 @@ Same flags as above, 8 prompts with 512 greedy output tokens each, output tokens
 
 MTP acceptance stays the same (1.7 to 1.8). Against an fp32 reference built from the checkpoint, both paths have the same per-token logprob error. With 2 speculative tokens the speed is the same; with 3 it is lower.
 
+### MiniCPM5
+
+From post5012, the MoE kernels also run [`BarraHome/MiniCPM5-15B-A2.5B-W4A16-Kosken`](https://huggingface.co/BarraHome/MiniCPM5-15B-A2.5B-W4A16-Kosken): 160 experts, top 16, sigmoid routing with a bias, a routed scale and an int8 shared expert.
+
+```sh
+docker run --device /dev/kfd --device /dev/dri --ipc=host \
+  -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
+  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5012 \
+  vllm serve BarraHome/MiniCPM5-15B-A2.5B-W4A16-Kosken --max-model-len 131072 \
+  --enable-auto-tool-choice --tool-call-parser minicpm5 --reasoning-parser qwen3 \
+  --speculative-config '{"method":"dspark","model":"openbmb/MiniCPM5-15B-A2.5B-DSpark","num_speculative_tokens":2}'
+```
+
+One user on the R9700, two prompts with 700 output tokens each, DSpark with 2 tokens:
+
+| | decode tok/s | ms per step |
+|---|---|---|
+| same vLLM and patches, stock MoE | 86 to 90 | 23.6 |
+| with the HIP MoE kernels | 199 to 206 | 10.5 |
+
+`tools/check_minicpm5.py` compares the MoE op with an fp32 reference on the weights of layers 1, 14 and 27, for 1 to 48 tokens: its error is the same as the error of a reference with the stock BF16 rounding.
+
+`patches/minicpm5.diff` has three changes:
+
+- `topk` is a constant in `grouped_topk` (vllm-project/vllm#76953). Without it, the Triton compiler for AMD hangs at the start with 160 experts.
+- `torch.compile` covers the MiniCPM5 model.
+- compressed-tensors keeps its CUDA-only Triton kernels off ROCm (vllm-project/compressed-tensors#991), so a quantization run does not need `CT_ENFORCE_EAGER=1`.
+
 ### Inkling 2 Mini
 
 The nightly base runs `thinkingmachines/Inkling-2-Mini` (NVFP4 experts as W4A16 on RDNA4, vllm-project/vllm#70848). The kernels of this repo do not touch it. On one R9700 (32 GB) it needs `--max-num-seqs 16` (the sampler warmup over the 200k vocabulary runs out of memory at the default 256) and fits about 44k tokens of KV cache, so `--max-model-len 32768`; the KV cache must stay BF16 (`--kv-cache-dtype fp8` is refused for Inkling2).
@@ -85,6 +113,7 @@ Switches (environment variables):
 |---|---|---|
 | `KOSKEN_HIP_MOE` | 1 | fused MoE kernels |
 | `KOSKEN_HIP_MOE_MELLUM` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for Mellum |
+| `KOSKEN_HIP_MOE_MINICPM5` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for MiniCPM5 |
 | `KOSKEN_HIP_HC` | 1 | fused hyper-connection kernels |
 | `KOSKEN_MOE_MAX_M` | 64 | largest token count for the MoE kernels (64 is the kernel limit) |
 | `KOSKEN_MELLUM_MAX_M` | 64 | largest token count for the Mellum MoE kernels (64 is the kernel limit) |
@@ -108,7 +137,7 @@ tools/resource.sh                            # VGPRs, scratch and spills per ker
 
 ## Limits
 
-- Built for this model's shapes: hidden 2048, expert intermediate 512, 256 experts, top 8, 4 hyper-connection streams with rank 256.
+- Built for the shapes of these models: hidden 2048 with expert intermediate 512 (Qwen4, MiniCPM5) and hidden 2304 with 896 (Mellum), up to 256 experts and top 16; 4 hyper-connection streams with rank 256.
 - One GPU: no tensor, expert or sequence parallel.
 - gfx1201 only.
 

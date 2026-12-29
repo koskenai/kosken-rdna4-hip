@@ -7,6 +7,8 @@ Loaded in every vLLM process through the `vllm.general_plugins` entry point. Swi
                          for M <= KOSKEN_MELLUM_MAX_M (default 64, the kernel limit: the WMMA expert
                          kernels read each active expert once and beat stock Triton at every M up
                          to 64 on the R9700); defaults to KOSKEN_HIP_MOE
+- KOSKEN_HIP_MOE_MINICPM5=1  fused MoE block of MiniCPM5-15B-A2.5B (sigmoid + bias top-16, int8 shared
+                         expert) for M <= KOSKEN_MOE_MAX_M; defaults to KOSKEN_HIP_MOE
 - KOSKEN_HIP_HC=1        fused hyper-connection mix for M <= KOSKEN_HC_MAX_M
 - KOSKEN_DRAFT_VOCAB=K   MTP drafter logits on token ids [0, K) only (greedy drafting); 0 = off
 
@@ -42,14 +44,15 @@ def register() -> None:
     _done = True
     moe = _env_int("KOSKEN_HIP_MOE", 0)
     mel = _env_int("KOSKEN_HIP_MOE_MELLUM", moe)
+    mc5 = _env_int("KOSKEN_HIP_MOE_MINICPM5", moe)
     hc = _env_int("KOSKEN_HIP_HC", 0)
     dv = _env_int("KOSKEN_DRAFT_VOCAB", 0)
-    if not (moe or mel or hc or dv):
+    if not (moe or mel or mc5 or hc or dv):
         return
     from vllm.logger import init_logger
 
     log = init_logger("vllm.kosken_rdna4")
-    _patch_cache_key(moe, mel, hc, dv)
+    _patch_cache_key(moe, mel, mc5, hc, dv)
     pkg = "vllm.models.qwen4_exp.amd."
     if moe:
         _on_import(pkg + "model", lambda m: _patch_moe(log, _env_int("KOSKEN_MOE_MAX_M", 64), m))
@@ -58,6 +61,9 @@ def register() -> None:
                    lambda m: _patch_mellum(log, _env_int("KOSKEN_MELLUM_MAX_M", 64), m))
         _on_import("vllm.model_executor.models.mellum",
                    lambda m: _patch_mellum_native(log, _env_int("KOSKEN_MELLUM_MAX_M", 64), m))
+    if mc5:
+        _on_import("vllm.models.minicpm5_moe.nvidia.model",
+                   lambda m: _patch_minicpm5(log, _env_int("KOSKEN_MOE_MAX_M", 64), m))
     if hc:
         _on_import(pkg + "hyperconnection", lambda m: _patch_hc(log, _env_int("KOSKEN_HC_MAX_M", 16), m))
     if dv:
@@ -123,7 +129,7 @@ def _on_import(name, fn):
 # ---------------------------------------------------------------- compile cache key
 
 
-def _patch_cache_key(moe, mel, hc, dv):
+def _patch_cache_key(moe, mel, mc5, hc, dv):
     """Put the switches into vLLM's AOT compile cache key.
 
     The key holds only vLLM's own env vars and config, so without this a graph traced with
@@ -138,7 +144,7 @@ def _patch_cache_key(moe, mel, hc, dv):
     with open(os.path.abspath(__file__), "rb") as f:
         py = hashlib.sha256(f.read()).hexdigest()[:16]
     factor = (f"kosken_rdna4 moe={moe}/{_env_int('KOSKEN_MOE_MAX_M', 64)} mellum={mel}/{_env_int('KOSKEN_MELLUM_MAX_M', 64)} "
-              f"hc={hc}/{_env_int('KOSKEN_HC_MAX_M', 16)} dv={dv} so={so} py={py}")
+              f"mc5={mc5} hc={hc}/{_env_int('KOSKEN_HC_MAX_M', 16)} dv={dv} so={so} py={py}")
     stock = caching.aot_compile_hash_factors
 
     def aot_compile_hash_factors(vllm_config):
@@ -513,6 +519,115 @@ def _patch_mellum(log, max_m, tm):
 
     Mixin.replace_modules = replace_modules
     log.info("kosken_rdna4: Mellum MoE (Transformers backend) patched (max M %d)", max_m)
+
+
+# ---------------------------------------------------------------- MiniCPM5 MoE
+
+
+def _prepare_minicpm5(block):
+    """Collect the tensors of one MiniCPM5 MoE block, or return the reason it cannot use HIP."""
+    runner = block.experts
+    if block.tp_size != 1 or block.ep_size != 1 or block.is_sequence_parallel or block.enable_eplb:
+        return "tensor, expert or sequence parallel, or EPLB"
+    if getattr(getattr(runner, "moe_config", None), "is_lora_enabled", False):
+        return "LoRA"
+    ex = next((m for m in runner.modules() if hasattr(m, "w13_weight_packed")), None)
+    if ex is None or not hasattr(ex, "w13_weight_scale") or not hasattr(ex, "w2_weight_scale"):
+        return f"no WNA16 experts under {type(runner).__name__}"
+    qm = getattr(ex, "quant_method", None)
+    if getattr(qm, "num_bits", 4) != 4 or getattr(qm, "symmetric", True) is False:
+        return "experts are not symmetric int4"
+    w13, w2, s13, s2 = ex.w13_weight_packed, ex.w2_weight_packed, ex.w13_weight_scale, ex.w2_weight_scale
+    if w13.dtype != torch.uint8 or w2.dtype != torch.uint8 or w13.dim() != 3 or w2.dim() != 3:
+        return f"w13 {w13.dtype} {tuple(w13.shape)}, w2 {w2.dtype} {tuple(w2.shape)}"
+    E, N2, Hh = w13.shape
+    H, I = Hh * 2, N2 // 2
+    if H != 2048 or I != 512 or E > 256 or tuple(w2.shape) != (E, H, I // 2):
+        return f"shape E={E} H={H} I={I} w2 {tuple(w2.shape)}"
+    if s13.dtype not in (torch.bfloat16, torch.float16) or s2.dtype != s13.dtype:
+        return f"scale dtype {s13.dtype}/{s2.dtype}"
+    if not all(t.is_contiguous() for t in (w13, w2, s13, s2)):
+        return "expert weights not contiguous"
+    if s13.shape[:2] != (E, 2 * I) or s2.shape[:2] != (E, H) or H % s13.shape[2] or I % s2.shape[2]:
+        return f"scales {tuple(s13.shape)} {tuple(s2.shape)}"
+    gs = H // s13.shape[2]
+    if I // s2.shape[2] != gs or gs < 32 or gs % 32:
+        return f"group size {gs} / {I // s2.shape[2]}"
+    router = getattr(runner, "router", None)
+    if getattr(router, "scoring_func", None) != "sigmoid" or getattr(router, "num_expert_group", 1) not in (None, 1):
+        return f"router {type(router).__name__} {getattr(router, 'scoring_func', None)}"
+    if int(router.top_k) > 16:
+        return f"top_k {router.top_k}"
+    bias = block.gate.e_score_correction_bias
+    if bias is None or bias.numel() != E:
+        return "no router bias"
+    wg = block.gate.weight
+    wg_bf = wg.to(torch.bfloat16).contiguous()
+    if tuple(wg.shape) != (E, H) or not torch.equal(wg_bf.to(wg.dtype), wg):
+        return "router weight is not exact in bf16"
+    sh = block.shared_experts
+    if sh is None:
+        return "no separate shared expert"
+    up, dn = _linear_int8(sh.gate_up_proj), _linear_int8(sh.down_proj)
+    if up is None or dn is None or tuple(up[0].shape) != (2 * I, H) or tuple(dn[0].shape) != (H, I):
+        return "shared expert is not int8 of the routed size"
+    return dict(wg=wg_bf, w13=w13, s13=s13, w2=w2, s2=s2, gs=gs, topk=int(router.top_k),
+                renorm=bool(router.renormalize), sw13=up[0], ss13=up[1], sw2=dn[0], ss2=dn[1],
+                bias=bias.detach().float().contiguous(), scale=float(block.routed_scaling_factor))
+
+
+def _patch_minicpm5(log, max_m, mm):
+    if not _ops_loaded(log):
+        return
+    from vllm.forward_context import get_forward_context
+    from vllm.utils.torch_utils import _USE_LAYERNAME, direct_register_custom_op
+
+    def run(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+        block = get_forward_context().no_compile_layers[layer_name]
+        k = block._kosken
+        if k is None:
+            k = block._kosken = _prepare_minicpm5(block)
+            if isinstance(k, str):
+                log.warning("kosken_rdna4: MiniCPM5 MoE %s stays stock: %s", layer_name, k)
+            else:
+                log.info_once("kosken_rdna4: HIP MoE on for MiniCPM5 (top-k %d, renorm %s, scale %s, group %d) "
+                              "for M <= %d", k["topk"], k["renorm"], k["scale"], k["gs"], max_m)
+        if isinstance(k, str) or x.shape[0] > max_m or x.shape[0] == 0:
+            return block._kosken_stock(x)
+        if not _USE_LAYERNAME:
+            get_forward_context().moe_layer_index += 1
+        return torch.ops.kosken_rdna4.moe_fused(
+            x.contiguous(), k["wg"], None, k["w13"], k["s13"], k["w2"], k["s2"], k["gs"], k["topk"],
+            k["renorm"], k["sw13"], k["ss13"], k["sw2"], k["ss2"], 1, k["bias"], k["scale"])
+
+    def fake(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+    direct_register_custom_op(op_name="kosken_minicpm5_moe_block", op_func=run, fake_impl=fake,
+                              mutates_args=[])
+
+    def moe_forward(self, hidden_states):
+        return torch.ops.vllm.kosken_minicpm5_moe_block(hidden_states, self._kosken_name)
+
+    Layer = mm.MiniCPM5DecoderLayer
+    stock_init = Layer.__init__
+
+    def __init__(self, vllm_config, prefix):
+        stock_init(self, vllm_config, prefix)
+        b = self.mlp
+        if not isinstance(b, mm.DeepseekV2MoE):
+            return
+        b._kosken = None
+        b._kosken_name = f"{prefix}.mlp.kosken_moe"
+        ctx = vllm_config.compilation_config.static_forward_context
+        if b._kosken_name in ctx:
+            raise ValueError(f"duplicate layer name {b._kosken_name}")
+        ctx[b._kosken_name] = b
+        b._kosken_stock = b.forward
+        b.forward = types.MethodType(moe_forward, b)
+
+    Layer.__init__ = __init__
+    log.info("kosken_rdna4: MiniCPM5 MoE patched (max M %d)", max_m)
 
 
 # ---------------------------------------------------------------- HC

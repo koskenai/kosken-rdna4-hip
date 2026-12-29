@@ -78,7 +78,9 @@ static inline const uint16_t* u16(const at::Tensor& t) { return (const uint16_t*
 //   2304 / 896  Mellum2.1-12B-A2.5B, no shared expert; with group size 128 it runs the WMMA
 //               kernels further down (moe_route_mma, moe_up_mma, moe_down_mma) instead
 
-#define TOPK_MAX 8
+#define TOPK_MAX 16
+#define PS (TOPK_MAX + 1)  // pair slots per token: the routed top-k, then the shared expert
+#define SH TOPK_MAX        // slot of the shared expert
 #ifndef RTILE
 #define RTILE 8   // activation rows (or pairs) per LDS tile
 #endif
@@ -158,6 +160,7 @@ struct MoeArgs {
   const uint16_t* wg; const uint16_t* wsg;
   const uint8_t* w13; const uint16_t* s13; const uint8_t* w2; const uint16_t* s2;
   int GS; int s_bf16;
+  const float* bias; float rscale;  // bias != nullptr: sigmoid scores, top-k on score + bias (MiniCPM5)
   int skind; const void* sw13; const float* ss13; const void* sw2; const float* ss2;
   float* logits; int* counter; float* pair_w;
   int* n_act; int* act; int* off; int* pairs;
@@ -233,7 +236,8 @@ __global__ __launch_bounds__(NT) void moe_route_kernel(MoeArgs A) {
     }
     __syncthreads();
     if (ok && half == 0 && lane < mt)
-      A.logits[(size_t)(m0 + lane) * (A.E + 1) + o] = rbf(part[wave][lane] + part[wave + 1][lane]);
+      A.logits[(size_t)(m0 + lane) * (A.E + 1) + o] =
+          A.bias ? part[wave][lane] + part[wave + 1][lane] : rbf(part[wave][lane] + part[wave + 1][lane]);
   }
 
   // ---- the last workgroup: top-k per row and the CSR
@@ -255,22 +259,30 @@ __global__ __launch_bounds__(NT) void moe_route_kernel(MoeArgs A) {
       const int e = lane + j * WAVE;
       v[j] = (e < E) ? __builtin_nontemporal_load(lg + e) : -INFINITY;
     }
-    float mx = -INFINITY;
+    if (A.bias) {
 #pragma unroll
-    for (int j = 0; j < 8; j++) mx = fmaxf(mx, v[j]);
-    mx = wave_max(mx);
-    float s = 0.f;
+      for (int j = 0; j < 8; j++) {
+        const int e = lane + j * WAVE;
+        v[j] = (e < E) ? sigmoid_f(v[j]) + A.bias[e] : -INFINITY;
+      }
+    } else {
+      float mx = -INFINITY;
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
-      v[j] = (lane + j * WAVE < E) ? __expf(v[j] - mx) : 0.f;
-      s += v[j];
+      for (int j = 0; j < 8; j++) mx = fmaxf(mx, v[j]);
+      mx = wave_max(mx);
+      float s = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        v[j] = (lane + j * WAVE < E) ? __expf(v[j] - mx) : 0.f;
+        s += v[j];
+      }
+      s = wave_sum(s);
+#pragma unroll
+      for (int j = 0; j < 8; j++) v[j] = (lane + j * WAVE < E) ? v[j] / s : -INFINITY;
     }
-    s = wave_sum(s);
-#pragma unroll
-    for (int j = 0; j < 8; j++) v[j] = (lane + j * WAVE < E) ? v[j] / s : -1.f;
     float tsum = 0.f;
     for (int i = 0; i < K; i++) {
-      float bv = -2.f;
+      float bv = -INFINITY;
       int bi = 0x7fffffff;
 #pragma unroll
       for (int j = 0; j < 8; j++)
@@ -283,14 +295,17 @@ __global__ __launch_bounds__(NT) void moe_route_kernel(MoeArgs A) {
       }
 #pragma unroll
       for (int j = 0; j < 8; j++)
-        if (lane + j * WAVE == bi) v[j] = -1.f;
+        if (lane + j * WAVE == bi) v[j] = -INFINITY;
+      if (A.bias) bv = sigmoid_f(__builtin_nontemporal_load(lg + bi));  // the weight has no bias
       tsum += bv;
-      if (lane == 0) { ids_s[m * K + i] = bi; A.pair_w[m * 9 + i] = bv; }
+      if (lane == 0) { ids_s[m * K + i] = bi; A.pair_w[m * PS + i] = bv; }
     }
     if (lane == 0) {
       if (A.renorm)
-        for (int i = 0; i < K; i++) A.pair_w[m * 9 + i] /= tsum;
-      A.pair_w[m * 9 + 8] = has_sh ? rbf(sigmoid_f(__builtin_nontemporal_load(lg + E))) : 0.f;
+        for (int i = 0; i < K; i++) A.pair_w[m * PS + i] /= tsum;
+      if (A.rscale != 1.f)
+        for (int i = 0; i < K; i++) A.pair_w[m * PS + i] *= A.rscale;
+      A.pair_w[m * PS + SH] = has_sh ? rbf(sigmoid_f(__builtin_nontemporal_load(lg + E))) : 1.f;  // no gate: weight 1
     }
   }
   __syncthreads();
@@ -306,14 +321,14 @@ __global__ __launch_bounds__(NT) void moe_route_kernel(MoeArgs A) {
     A.off[slot] = off0;
     int o3 = off0;
     for (int p = 0; p < M * K; p++)
-      if (ids_s[p] == t) A.pairs[o3++] = (p / K) * 9 + (p % K);
+      if (ids_s[p] == t) A.pairs[o3++] = (p / K) * PS + (p % K);
   }
   if (t == 0) {
     int na = na_r, np = np_r;
     if (A.skind) {
       A.act[na] = E;
       A.off[na] = np;
-      for (int m = 0; m < M; m++) A.pairs[np + m] = m * 9 + 8;
+      for (int m = 0; m < M; m++) A.pairs[np + m] = m * PS + SH;
       na++;
       np += M;
     }
@@ -363,7 +378,7 @@ __device__ __forceinline__ void up_body(const MoeArgs A, int e, int blk, int n, 
     for (int i = t; i < nt * (H / 8); i += NT) {
       const int q = i / (H / 8), k = (i % (H / 8)) * 8;
       *reinterpret_cast<uint4*>(xs + q * H + k) = *reinterpret_cast<const uint4*>(
-          A.x + (size_t)(prs[q0 + q] / 9) * A.ldx + k);
+          A.x + (size_t)(prs[q0 + q] / PS) * A.ldx + k);
     }
     __syncthreads();
 #pragma unroll 1
@@ -481,9 +496,9 @@ __global__ __launch_bounds__(NT) void moe_finalize_kernel(MoeArgs A) {
   const int m = blockIdx.x, d = blockIdx.y * NT + threadIdx.x;
   if (d >= A.H) return;
   float s = 0.f;
-  for (int k = 0; k < A.topk; k++) s += A.y[(size_t)(m * 9 + k) * A.H + d];
+  for (int k = 0; k < A.topk; k++) s += A.y[(size_t)(m * PS + k) * A.H + d];
   s = rbf(s);
-  if (A.skind) s += A.y[(size_t)(m * 9 + 8) * A.H + d];
+  if (A.skind) s += A.y[(size_t)(m * PS + SH) * A.H + d];
   A.out[(size_t)m * A.ldo + d] = f2bf(s);
 }
 
@@ -618,7 +633,7 @@ __global__ __launch_bounds__(HH / MMA_GS * WAVE) void moe_up_mma_kernel(MoeArgs 
     const int nt = min(16, n - q0);
     if (q0) wb[0].load(wrow, srow, A.s_bf16, wave);
     MmaA a;
-    a.load(nn < nt ? A.x + (size_t)(prs[q0 + nn] / 9) * A.ldx : nullptr, wave);
+    a.load(nn < nt ? A.x + (size_t)(prs[q0 + nn] / PS) * A.ldx : nullptr, wave);
 #pragma unroll
     for (int r = 0; r < R; r++) {
       if (r + 1 < R) {
@@ -727,7 +742,7 @@ __global__ __launch_bounds__(II / MMA_GS * WAVE) void moe_down_mma_kernel(MoeArg
     const int m = i / DB, d = d0 + i % DB;
     float acc = 0.f;
     for (int k = 0; k < A.topk; k++)
-      acc += __builtin_nontemporal_load(A.y + (size_t)(m * 9 + k) * HH + d);
+      acc += __builtin_nontemporal_load(A.y + (size_t)(m * PS + k) * HH + d);
     A.out[(size_t)m * A.ldo + d] = f2bf(rbf(acc));
   }
   if (t == 0) A.counter[1 + blockIdx.x] = 0;
@@ -842,8 +857,8 @@ __global__ __launch_bounds__(NT) void moe_route_mma_kernel(MoeArgs A) {
   if (t < M) {
     float tsum = 0.f;
     for (int i = 0; i < K; i++) tsum += wsel[t][i];
-    for (int i = 0; i < K; i++) A.pair_w[t * 9 + i] = A.renorm ? wsel[t][i] / tsum : wsel[t][i];
-    A.pair_w[t * 9 + 8] = 0.f;
+    for (int i = 0; i < K; i++) A.pair_w[t * PS + i] = A.renorm ? wsel[t][i] / tsum : wsel[t][i];
+    A.pair_w[t * PS + SH] = 0.f;
   }
   const uint32_t lo = t < E ? tmask[t][0] : 0u, hi = t < E ? tmask[t][1] : 0u;
   const int c = __popc(lo) + __popc(hi);
@@ -856,11 +871,11 @@ __global__ __launch_bounds__(NT) void moe_route_mma_kernel(MoeArgs A) {
     int o = off0;
     for (uint32_t b = lo; b; b &= b - 1) {
       const int m = __builtin_ctz(b);
-      A.pairs[o++] = m * 9 + kslot[m][t];
+      A.pairs[o++] = m * PS + kslot[m][t];
     }
     for (uint32_t b = hi; b; b &= b - 1) {
       const int m = 32 + __builtin_ctz(b);
-      A.pairs[o++] = m * 9 + kslot[m][t];
+      A.pairs[o++] = m * PS + kslot[m][t];
     }
   }
   if (t == 0) {
@@ -905,10 +920,10 @@ static void moe_launch(const MoeArgs& A, int nout, int slots, hipStream_t stream
   }
   hipLaunchKernelGGL((moe_route_kernel<HH>), dim3((nout + 3) / 4), dim3(NT), 0, stream, A);
   // up: 16 j per block for int4, 8 for int8, 4 for bf16 -> I / 4 blocks at most
-  const int up_y = A.skind ? II / 4 : II / (NT / Tile<0, HH>::TPR / 2);
+  const int up_y = A.skind == 2 ? II / 4 : A.skind ? II / 8 : II / (NT / Tile<0, HH>::TPR / 2);
   hipLaunchKernelGGL((moe_up_kernel<HH, II>), dim3(slots, up_y), dim3(NT), 0, stream, A);
   // down: 128 rows per block for int4, 64 for int8, 32 for bf16 -> H / 32 blocks at most
-  const int dn_y = A.skind ? HH / 32 : HH / (NT / Tile<0, II>::TPR);
+  const int dn_y = A.skind == 2 ? HH / 32 : A.skind ? HH / 64 : HH / (NT / Tile<0, II>::TPR);
   hipLaunchKernelGGL((moe_down_kernel<HH, II>), dim3(slots, dn_y), dim3(NT), 0, stream, A);
   hipLaunchKernelGGL(moe_finalize_kernel, dim3(A.M, (HH + NT - 1) / NT), dim3(NT), 0, stream, A);
 }
@@ -927,7 +942,7 @@ at::Tensor moe_fused(const at::Tensor& x, const at::Tensor& wg,
                      int64_t group_size, int64_t topk, bool renorm,
                      const std::optional<at::Tensor>& sw13, const std::optional<at::Tensor>& ss13,
                      const std::optional<at::Tensor>& sw2, const std::optional<at::Tensor>& ss2,
-                     int64_t shared_kind) {
+                     int64_t shared_kind, const std::optional<at::Tensor>& bias, double scale) {
   TORCH_CHECK(x.dtype() == at::kBFloat16 && x.dim() == 2 && x.stride(1) == 1);
   const at::cuda::CUDAGuard guard(x.device());
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -937,7 +952,10 @@ at::Tensor moe_fused(const at::Tensor& x, const at::Tensor& wg,
               "built for hidden/intermediate 2048/512 (Qwen4) and 2304/896 (Mellum), got ", H,
               "/", I);
   TORCH_CHECK(qwen4 || shared_kind == 0, "a shared expert is built for 2048/512 only");
-  TORCH_CHECK(E <= 256 && topk <= TOPK_MAX && M <= 64, "E <= 256, topk <= 8, M <= 64");
+  TORCH_CHECK(E <= 256 && topk <= TOPK_MAX && M <= 64, "E <= 256, topk <= 16, M <= 64");
+  TORCH_CHECK(!bias || (qwen4 && bias->numel() == E && bias->dtype() == at::kFloat && bias->is_contiguous()),
+              "the router bias must be fp32 [E], for 2048/512");
+  TORCH_CHECK(scale == 1.0 || qwen4, "a routed scale is built for 2048/512 only");
   TORCH_CHECK(group_size >= 32 && group_size % 32 == 0);
   TORCH_CHECK(H % group_size == 0 && I % group_size == 0, "group size must divide H and I");
   TORCH_CHECK(w13.dim() == 3 && w13.size(0) == E && w13.size(1) == 2 * I && w13.size(2) * 2 == H &&
@@ -948,14 +966,15 @@ at::Tensor moe_fused(const at::Tensor& x, const at::Tensor& wg,
   if (M == 0) return out;
   auto iopt = opts.dtype(at::kInt), fopt = opts.dtype(at::kFloat);
   auto logits = at::empty({M, E + 1}, fopt);
-  auto pair_w = at::empty({M * 9}, fopt);
-  auto meta = at::empty({1 + (E + 1) + (E + 2) + M * 9}, iopt);
-  auto h = at::empty({M * 9, I}, fopt);
-  auto y = at::empty({M * 9, H}, fopt);
+  auto pair_w = at::empty({M * PS}, fopt);
+  auto meta = at::empty({1 + (E + 1) + (E + 2) + M * PS}, iopt);
+  auto h = at::empty({M * PS, I}, fopt);
+  auto y = at::empty({M * PS, H}, fopt);
 
   MoeArgs A;
   A.x = u16(x); A.ldx = x.stride(0); A.M = M; A.H = H; A.I = I; A.E = E;
   A.topk = topk; A.renorm = renorm;
+  A.bias = bias ? bias->data_ptr<float>() : nullptr; A.rscale = (float)scale;
   A.wg = u16(wg); A.wsg = (shared_kind && wsg) ? u16(*wsg) : nullptr;
   A.w13 = (const uint8_t*)w13.data_ptr(); A.s13 = u16(s13);
   A.w2 = (const uint8_t*)w2.data_ptr(); A.s2 = u16(s2);
@@ -1195,7 +1214,7 @@ TORCH_LIBRARY(kosken_rdna4, m) {
   m.def(
       "moe_fused(Tensor x, Tensor wg, Tensor? wsg, Tensor w13, Tensor s13, Tensor w2, "
       "Tensor s2, int group_size, int topk, bool renorm, Tensor? sw13, Tensor? ss13, "
-      "Tensor? sw2, Tensor? ss2, int shared_kind) -> Tensor");
+      "Tensor? sw2, Tensor? ss2, int shared_kind, Tensor? bias=None, float scale=1.0) -> Tensor");
   m.def(
       "hc_mix(Tensor res, Tensor? blk, Tensor? inj, Tensor nw, float eps, Tensor wdi, "
       "Tensor wup, int hc, int R, bool want_inj) -> (Tensor, Tensor, Tensor)");

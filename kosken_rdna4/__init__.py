@@ -13,7 +13,7 @@ torch.ops.load_library(os.path.join(_here, "_C.so"))
 
 @torch.library.register_fake("kosken_rdna4::moe_fused")
 def _moe_fused_fake(x, wg, wsg, w13, s13, w2, s2, group_size, topk, renorm, sw13, ss13, sw2,
-                    ss2, shared_kind):
+                    ss2, shared_kind, bias=None, scale=1.0):
     return x.new_empty(x.shape)
 
 

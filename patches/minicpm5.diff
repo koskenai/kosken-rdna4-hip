@@ -1,0 +1,48 @@
+--- a/vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py
++++ b/vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import operator
+ from functools import partial
+ 
+ import torch
+@@ -123,6 +124,11 @@
+ 
+     assert hidden_states.size(0) == gating_output.size(0), "Number of tokens mismatch"
+ 
++    # Specialize topk. As a symbolic int it is only bounded by the expert count, and
++    # Inductor unrolls the renormalizing sum up to that bound, which takes LLVM minutes
++    # to compile for AMDGPU.
++    topk = operator.index(topk)
++
+     if scoring_func == "softmax":
+         scores = torch.softmax(gating_output, dim=-1)
+     elif scoring_func == "sigmoid":
+--- a/vllm/models/minicpm5_moe/nvidia/model.py
++++ b/vllm/models/minicpm5_moe/nvidia/model.py
+@@ -15,6 +15,7 @@
+ import torch
+ from torch import nn
+ 
++from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig
+ from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+ from vllm.model_executor.layers.attention import Attention
+@@ -182,6 +183,7 @@
+         return self.mlp(hidden_states), residual
+ 
+ 
++@support_torch_compile
+ class MiniCPM5Model(nn.Module, EagleModelMixin):
+     supports_aux_hidden_states_over_pp = True
+ 
+--- a/compressed_tensors/utils/triton.py
++++ b/compressed_tensors/utils/triton.py
+@@ -98,4 +98,5 @@
+ def triton_req(*args, **kwargs) -> bool:
+     """Standard requirement for using triton, to be used with `ImplBackend`"""
+     x: torch.Tensor = args[0]
+-    return HAS_TRITON and (x.is_cuda or x.is_xpu)
++    is_nvidia = x.is_cuda and torch.version.hip is None
++    return HAS_TRITON and (is_nvidia or x.is_xpu)
