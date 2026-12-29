@@ -12,8 +12,9 @@ E, H, I, K, S = C["n_routed_experts"], C["hidden_size"], C["moe_intermediate_siz
 dev = "cuda"; bf = lambda t: t.to(torch.bfloat16).float()
 u8 = lambda t: t.contiguous().view(torch.uint8)
 def q4(p): b = u8(p); return torch.stack([b & 15, b >> 4], -1).reshape(b.shape[0], -1).float() - 8
+MS = [int(m) for m in os.environ.get("MS", "1,3,8,48").split(",")]
 torch.manual_seed(0); worst = 0
-for L in (1, 14, 27):
+for L in [int(l) for l in os.environ.get("LAYERS", "1,14,27").split(",")]:
     P = f"model.layers.{L}.mlp."; w = {}
     for n in ("gate", "up", "down"):
         w[n] = torch.stack([T(f"{P}experts.{e}.{n}_proj.weight_packed") for e in range(E)]).to(dev); w[n + "s"] = torch.stack([T(f"{P}experts.{e}.{n}_proj.weight_scale") for e in range(E)]).to(dev)
@@ -23,7 +24,7 @@ for L in (1, 14, 27):
     sw13 = torch.cat([i8["gate"][0], i8["up"][0]]).contiguous(); ss13 = torch.cat([i8["gate"][1], i8["up"][1]]); sw2, ss2 = i8["down"]
     gs = H // s13.shape[2]
     deq = lambda p, s: q4(p) * s.float().repeat_interleave(gs, 1)
-    for M in (1, 3, 8, 48):
+    for M in MS:
         x = (torch.randn(M, H, device=dev) * 0.5 + wg[torch.randint(E, (M,), device=dev)].float() * 20).to(torch.bfloat16); xf = x.float()
         for renorm in (True, False):
             sc = (xf @ wg.float().T).sigmoid(); ids = (sc + bias).topk(K, -1)[1]; pw = sc.gather(1, ids); pw = (pw / pw.sum(-1, keepdim=True) if renorm else pw) * S

@@ -22,14 +22,14 @@ Mean NLL on about 25k tokens of text and code: 1.0448 stock, 1.0462 with the ker
 
 ## Use
 
-The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5012` (it adds MiniCPM5-15B-A2.5B; the tag `experimental` still points to post5008). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5012 .`
+The image is on GHCR: `ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5013` (it adds MiniCPM5-15B-A2.5B; the tag `experimental` still points to post5008). To build it yourself: `docker build -t ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5013 .`
 
-post5012 is built on the vLLM ROCm nightly of 2026-12-26 (vLLM 0.36.0rc1.dev879, commit 20a55df) plus three patches: `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068) and `patches/mellum-native.diff` (a native Mellum model and its MTP draft, see below), and `patches/minicpm5.diff` (MiniCPM5 on AMD, see below). The base is a nightly and not the `v0.36.0` release because the release was cut from main on 2026-12-15 and lacks the QSA early exit (vllm-project/vllm#73048). The earlier `v0.36.0rc1.post5008`, `v0.36.0rc1.post5007` and `v0.35.0.post5005` stay on GHCR.
+post5013 is built on the vLLM ROCm nightly of 2026-12-26 (vLLM 0.36.0rc1.dev879, commit 20a55df) plus three patches: `patches/qsa-rdna4-tiles.diff` (the RDNA4 QSA launch profile of vllm-project/vllm#72068) and `patches/mellum-native.diff` (a native Mellum model and its MTP draft, see below), and `patches/minicpm5.diff` (MiniCPM5 on AMD, see below). The base is a nightly and not the `v0.36.0` release because the release was cut from main on 2026-12-15 and lacks the QSA early exit (vllm-project/vllm#73048). The earlier `v0.36.0rc1.post5012`, `v0.36.0rc1.post5008`, `v0.36.0rc1.post5007` and `v0.35.0.post5005` stay on GHCR.
 
 ```sh
 docker run --device /dev/kfd --device /dev/dri --ipc=host \
   -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
-  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5012 \
+  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5013 \
   vllm serve BarraHome/Qwen4-35B-A3B-W4A16-Kosken --trust-remote-code \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
@@ -72,20 +72,26 @@ From post5012, the MoE kernels also run [`BarraHome/MiniCPM5-15B-A2.5B-W4A16-Kos
 ```sh
 docker run --device /dev/kfd --device /dev/dri --ipc=host \
   -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
-  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5012 \
+  ghcr.io/koskenai/vllm-openai-rocm-rdna4:v0.36.0rc1.post5013 \
   vllm serve BarraHome/MiniCPM5-15B-A2.5B-W4A16-Kosken --max-model-len 131072 \
   --enable-auto-tool-choice --tool-call-parser minicpm5 --reasoning-parser qwen3 \
   --speculative-config '{"method":"dspark","model":"openbmb/MiniCPM5-15B-A2.5B-DSpark","num_speculative_tokens":2}'
 ```
 
-One user on the R9700, two prompts with 700 output tokens each, DSpark with 2 tokens:
+From post5013, the routed experts run on the matrix cores: each active expert's weights are read once for all the tokens routed to it. Chat benchmark on the R9700, DSpark with 2 tokens, total output tokens per second:
 
-| | decode tok/s | ms per step |
+| Users | post5012 | post5013 |
 |---|---|---|
-| same vLLM and patches, stock MoE | 86 to 90 | 23.6 |
-| with the HIP MoE kernels | 199 to 206 | 10.5 |
+| 1 | 200 | 212 |
+| 4 | 381 | 515 |
+| 8 | 464 | 755 |
+| 16 | 527 | 1060 |
 
-`tools/check_minicpm5.py` compares the MoE op with an fp32 reference on the weights of layers 1, 14 and 27, for 1 to 48 tokens: its error is the same as the error of a reference with the stock BF16 rounding.
+With the stock MoE and the same patches, one user gets 86 to 90 tok/s.
+
+Keep the default draft mode. `"draft_sample_method":"probabilistic"` raised the acceptance to about 65%, but a step took 19 ms instead of 10 ms with one user.
+
+`tools/check_minicpm5.py` compares the MoE op with an fp32 reference on real weights. The matrix-core path was checked on layer 1 for 1 to 64 tokens: its error is the same as the error of a reference with the stock BF16 rounding. On the full model, 3,000 greedy tokens scored again with the stock kernels have the same first choice in 97.4% of the positions.
 
 `patches/minicpm5.diff` has three changes:
 
@@ -114,6 +120,7 @@ Switches (environment variables):
 | `KOSKEN_HIP_MOE` | 1 | fused MoE kernels |
 | `KOSKEN_HIP_MOE_MELLUM` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for Mellum |
 | `KOSKEN_HIP_MOE_MINICPM5` | same as `KOSKEN_HIP_MOE` | fused MoE kernels for MiniCPM5 |
+| `KOSKEN_MOE_MMA_MIN_M` | 1 | MiniCPM5: smallest token count for the matrix-core path; below it the plain kernels run |
 | `KOSKEN_HIP_HC` | 1 | fused hyper-connection kernels |
 | `KOSKEN_MOE_MAX_M` | 64 | largest token count for the MoE kernels (64 is the kernel limit) |
 | `KOSKEN_MELLUM_MAX_M` | 64 | largest token count for the Mellum MoE kernels (64 is the kernel limit) |

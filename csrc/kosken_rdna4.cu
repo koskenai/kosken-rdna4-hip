@@ -7,6 +7,7 @@
 // All kernels are CUDA-graph safe: the grids depend only on M.
 #include <torch/all.h>
 #include <torch/library.h>
+#include <cstdlib>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_runtime.h>
@@ -165,6 +166,7 @@ struct MoeArgs {
   float* logits; int* counter; float* pair_w;
   int* n_act; int* act; int* off; int* pairs;
   float* h; float* y; uint16_t* out; int ldo;
+  float* hsh;  // WMMA path with a shared expert: its h in fp32 [M * PS, I] (h holds bf16 there)
 };
 
 __device__ __forceinline__ int block_excl_scan(int v, int* tmp, int* total) {
@@ -296,6 +298,7 @@ __global__ __launch_bounds__(NT) void moe_route_kernel(MoeArgs A) {
 #pragma unroll
       for (int j = 0; j < 8; j++)
         if (lane + j * WAVE == bi) v[j] = -INFINITY;
+      if (bi >= E) bi = i;  // NaN row (garbage input of a graph capture): any valid expert
       if (A.bias) bv = sigmoid_f(__builtin_nontemporal_load(lg + bi));  // the weight has no bias
       tsum += bv;
       if (lane == 0) { ids_s[m * K + i] = bi; A.pair_w[m * PS + i] = bv; }
@@ -492,6 +495,24 @@ __global__ __launch_bounds__(NT) void moe_down_kernel(MoeArgs A) {
   }
 }
 
+// The int8 shared expert alone (the last active slot), next to the WMMA kernels.
+template <int HH, int II>
+__global__ __launch_bounds__(NT) void moe_shared_up_kernel(MoeArgs A) {
+  __shared__ __align__(16) uint16_t xs[RTILE * HH];
+  __shared__ float gu[RTILE][32];
+  const int s = *A.n_act - 1, p0 = A.off[s];
+  A.h = A.hsh;
+  up_body<1, HH>(A, A.E, blockIdx.x, A.off[s + 1] - p0, A.pairs + p0, xs, gu);
+}
+
+template <int HH, int II>
+__global__ __launch_bounds__(NT) void moe_shared_down_kernel(MoeArgs A) {
+  __shared__ __align__(16) float hs[RTILE * II];
+  const int s = *A.n_act - 1, p0 = A.off[s];
+  A.h = A.hsh;
+  down_body<1, II>(A, A.E, blockIdx.x, A.off[s + 1] - p0, A.pairs + p0, hs);
+}
+
 __global__ __launch_bounds__(NT) void moe_finalize_kernel(MoeArgs A) {
   const int m = blockIdx.x, d = blockIdx.y * NT + threadIdx.x;
   if (d >= A.H) return;
@@ -613,6 +634,7 @@ __global__ __launch_bounds__(HH / MMA_GS * WAVE) void moe_up_mma_kernel(MoeArgs 
   const int s = blockIdx.y;
   if (s >= *A.n_act) return;
   const int e = A.act[s];
+  if (e >= A.E) return;  // the shared expert has its own kernels
   const int t = threadIdx.x, wave = t / WAVE, lane = t % WAVE, nn = lane % 16;
   auto rows = [&](int r, const uint8_t** wrow, const uint16_t** srow) {
     const size_t rg = (size_t)e * 2 * II + (blockIdx.x * R + r) * 16 + nn;
@@ -678,6 +700,7 @@ __global__ __launch_bounds__(II / MMA_GS * WAVE) void moe_down_mma_kernel(MoeArg
   const int na = *A.n_act;
   if (s >= na) return;
   const int e = A.act[s];
+  if (e >= A.E) return;
   const int d0 = blockIdx.x * DB;
   auto rows = [&](int r, const uint8_t** wrow, const uint16_t** srow) {
 #pragma unroll
@@ -748,6 +771,9 @@ __global__ __launch_bounds__(II / MMA_GS * WAVE) void moe_down_mma_kernel(MoeArg
   if (t == 0) A.counter[1 + blockIdx.x] = 0;
 }
 
+#ifndef MMA_MIN_M
+#define MMA_MIN_M 1     // MiniCPM5: WMMA from this many tokens on (faster at every size, 1 to 64)
+#endif
 #ifndef MMA_UP_R
 #define MMA_UP_R 4      // up: tiles of 16 j per workgroup
 #endif
@@ -918,6 +944,22 @@ static void moe_launch(const MoeArgs& A, int nout, int slots, hipStream_t stream
       return;
     }
   }
+  if constexpr (has_shared_shape<HH, II>()) {
+    if (mma) {  // MiniCPM5: routed experts on the matrix cores, the int8 shared expert next to them
+      constexpr int UR = MMA_UP_R, DR = MMA_DN_R, DT = MMA_DN_NTL;
+      static_assert(HH % MMA_GS == 0 && II % MMA_GS == 0 && II % (UR * 16) == 0 && HH % (DR * DT * 16) == 0,
+                    "WMMA grids must tile");
+      const int rs = slots - 1;  // without the shared slot
+      hipLaunchKernelGGL((moe_route_kernel<HH>), dim3((nout + 3) / 4), dim3(NT), 0, stream, A);
+      hipLaunchKernelGGL((moe_up_mma_kernel<HH, II, UR>), dim3(II / (UR * 16), rs), dim3(HH / MMA_GS * WAVE), 0, stream, A);
+      hipLaunchKernelGGL((moe_shared_up_kernel<HH, II>), dim3(II / 8), dim3(NT), 0, stream, A);
+      hipLaunchKernelGGL((moe_down_mma_kernel<HH, II, DT, DR, false>), dim3(HH / (DR * DT * 16), rs),
+                         dim3(II / MMA_GS * WAVE), 0, stream, A);
+      hipLaunchKernelGGL((moe_shared_down_kernel<HH, II>), dim3(HH / 64), dim3(NT), 0, stream, A);
+      hipLaunchKernelGGL(moe_finalize_kernel, dim3(A.M, (HH + NT - 1) / NT), dim3(NT), 0, stream, A);
+      return;
+    }
+  }
   hipLaunchKernelGGL((moe_route_kernel<HH>), dim3((nout + 3) / 4), dim3(NT), 0, stream, A);
   // up: 16 j per block for int4, 8 for int8, 4 for bf16 -> I / 4 blocks at most
   const int up_y = A.skind == 2 ? II / 4 : A.skind ? II / 8 : II / (NT / Tile<0, HH>::TPR / 2);
@@ -992,7 +1034,12 @@ at::Tensor moe_fused(const at::Tensor& x, const at::Tensor& wg,
   const int nout = E + (A.wsg ? 1 : 0);
   const int slots = std::min(E, M * (int)topk) + (shared_kind ? 1 : 0);
   if (qwen4) {
-    moe_launch<2048, 512>(A, nout, slots, stream, false);
+    // KOSKEN_MOE_MMA_MIN_M: the plain kernels below this many tokens (to compare the two paths)
+    const char* mm = std::getenv("KOSKEN_MOE_MMA_MIN_M");
+    const bool mma = bias && shared_kind == 1 && group_size == MMA_GS && M >= (mm && *mm ? std::atoi(mm) : MMA_MIN_M);
+    at::Tensor hsh;
+    if (mma) { hsh = at::empty({M * PS, I}, fopt); A.hsh = hsh.data_ptr<float>(); }
+    moe_launch<2048, 512>(A, nout, slots, stream, mma);
   } else {
     // WMMA expert kernels (weights read once per active expert) for group size 128
     moe_launch<2304, 896>(A, nout, slots, stream, group_size == MMA_GS);
